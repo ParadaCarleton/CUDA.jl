@@ -15,6 +15,11 @@ are listed as subsections of the minor release they belong to.
 
 ## v6.5 (unreleased)
 
+*New features*:
+
+- The `ptxas_flags` preference on CUDACore passes extra command-line flags to `ptxas`,
+  for example `--split-compile 0`.
+
 *Bug fixes*:
 
 - Indexing a `CuDeviceArray` with multiple indices checks every index against

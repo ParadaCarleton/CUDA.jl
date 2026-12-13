@@ -147,6 +147,13 @@ end
 end
 
 
+@testset "ptxas flags" begin
+    @test CUDACore.parse_ptxas_flags("") == String[]
+    @test CUDACore.parse_ptxas_flags("--split-compile 0") == ["--split-compile", "0"]
+    @test CUDACore.parse_ptxas_flags("  -O3 \t --warn-on-spills\n") == ["-O3", "--warn-on-spills"]
+    @test CUDACore.ptxas_flags isa Vector{String}
+end
+
 @testset "compilation params" begin
     llvm22 = CUDACore.llvm_compat(v"22")
     @test CUDACore.default_ptx_versions(llvm22, CUDACore.ptxas_compat(v"12.9")) ==

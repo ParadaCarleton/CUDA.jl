@@ -1,5 +1,10 @@
 ## gpucompiler interface implementation
 
+# Extra `ptxas` flags (e.g. `--split-compile 0`), read at load time so that changing the
+# preference recompiles package images that hold compiled kernels.
+parse_ptxas_flags(flags::AbstractString)::Vector{String} = String.(split(flags))
+const ptxas_flags = parse_ptxas_flags(Preferences.@load_preference("ptxas_flags", ""))
+
 abstract type AbstractCUDACompilerParams <: AbstractCompilerParams end
 
 Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
@@ -489,6 +494,7 @@ function compile(@nospecialize(job::CompilerJob))
         "--verbose",
         "--gpu-name", arch,
         "--output-file", ptxas_output,
+        ptxas_flags...,
         ptx_input
     ])
     proc, log = run_and_collect(`$(CUDA_Compiler.ptxas()) $ptxas_opts`)
