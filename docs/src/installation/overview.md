@@ -310,6 +310,23 @@ builds. Call `CUDA.reset_runtime_version!()` to undo it.
 The preference applies to the whole environment.
 
 
+### Passing flags to `ptxas`
+
+Set the `ptxas_flags` preference on CUDACore to pass extra command-line flags to `ptxas`.
+The value is a string, split on whitespace, and empty by default. For example, recent
+`ptxas` versions run their optimizations on all CPUs with `--split-compile 0`:
+
+```toml
+# LocalPreferences.toml
+[CUDACore]
+ptxas_flags = "--split-compile 0"
+```
+
+The flags apply to every kernel. CUDA.jl reads the preference when it loads, so changing
+it recompiles CUDACore and the packages that depend on it. An invalid flag makes `ptxas`
+fail, and the error message lists the flags it received.
+
+
 ## Precompiling CUDA.jl without CUDA
 
 CUDA.jl can be precompiled and imported on systems without a GPU or CUDA installation. This

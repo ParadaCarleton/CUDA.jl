@@ -49,6 +49,8 @@ deprecated (see *Deprecations* below).
 
 *New features*:
 
+- The `ptxas_flags` preference on CUDACore passes extra command-line flags to `ptxas`,
+  for example `--split-compile 0`.
 - Kernels can be compiled with NVIDIA's libNVVM instead of LLVM's NVPTX back-end, with
   `@cuda codegen=:nvvm` or CUDACore's `codegen` preference. This is experimental and
   requires CUDA 13.5.
