@@ -1,3 +1,13 @@
+using Logging
+
+"""Delete `entry` when the cache reports that it reads it, as a pruning process could."""
+struct PruneOnRead <: Logging.AbstractLogger
+    entry::String
+end
+Logging.min_enabled_level(::PruneOnRead) = Logging.Debug
+Logging.shouldlog(::PruneOnRead, args...) = true
+Logging.handle_message(logger::PruneOnRead, args...; kwargs...) = rm(logger.entry; force=true)
+
 @testset "ptxas output cache" begin
     mktempdir() do cache
         mktempdir() do scratch
@@ -14,6 +24,10 @@
             entry = only(readdir(cache; join=true))
             write(entry, "")
             @test compile(["ptxas", "--gpu-name", "sm_89", "ptx"]) == "image 2"
+            @test filesize(entry) > 0
+            # an entry deleted between the lookup and the copy is assembled again
+            pruning = PruneOnRead(entry)
+            @test Logging.with_logger(() -> compile(["ptxas", "--gpu-name", "sm_89", "ptx"]), pruning) == "image 3"
             @test filesize(entry) > 0
             runs[] = 1
 

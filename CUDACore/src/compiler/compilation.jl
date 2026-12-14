@@ -515,6 +515,26 @@ const PTXAS_CACHE_SECONDS = 30 * 24 * 60 * 60
 const ptxas_cache_lock = ReentrantLock()
 
 """
+    copy_entry(entry, output)
+
+Copy the cache file `entry` to `output` and mark it used. Return `false` without an entry to copy.
+Another process may delete an entry at any time.
+"""
+function copy_entry(entry::String, output::AbstractString)::Bool
+    # `touch` of a deleted entry leaves an empty file
+    filesize(entry) > 0 || return false
+    @debug "Reading PTX compiler output from $entry" _group=:CUDA
+    try
+        cp(entry, output; force=true)
+    catch err
+        err isa Base.IOError && err.code == Base.UV_ENOENT || rethrow()
+        return false
+    end
+    touch(entry)
+    return true
+end
+
+"""
     cached_ptxas(assemble, cache, key, output; now=time())
 
 Copy to `output` the file that an earlier call with the same `key` kept in `cache`.
@@ -527,21 +547,15 @@ A miss also deletes the entries unused for 30 days.
 function cached_ptxas(assemble, cache::AbstractString, key::AbstractVector{<:AbstractString},
                       output::AbstractString; now::Real=time())
     entry = joinpath(cache, bytes2hex(sha256(join(key, '\0'))))
-    # another process may delete an entry at any time: `touch` then leaves an empty file
-    if filesize(entry) > 0
-        @debug "PTX compiler output read from $entry" _group=:CUDA
-        cp(entry, output; force=true)
-        touch(entry)
-    else
-        assemble()
-        for path in readdir(cache; join=true)
-            now - mtime(path) > PTXAS_CACHE_SECONDS && rm(path; force=true)
-        end
-        # another process may write the same entry, so publish it by a rename
-        partial = tempname(cache)
-        cp(output, partial)
-        mv(partial, entry; force=true)
+    copy_entry(entry, output) && return output
+    assemble()
+    for path in readdir(cache; join=true)
+        now - mtime(path) > PTXAS_CACHE_SECONDS && rm(path; force=true)
     end
+    # another process may write the same entry, so publish it by a rename
+    partial = tempname(cache)
+    cp(output, partial)
+    mv(partial, entry; force=true)
     return output
 end
 
