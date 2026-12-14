@@ -521,7 +521,6 @@ Copy the cache file `entry` to `output` and mark it used. Return `false` without
 Another process may delete an entry at any time.
 """
 function copy_entry(entry::String, output::AbstractString)::Bool
-    # `touch` of a deleted entry leaves an empty file
     filesize(entry) > 0 || return false
     @debug "Reading PTX compiler output from $entry" _group=:CUDA
     try
@@ -530,6 +529,8 @@ function copy_entry(entry::String, output::AbstractString)::Bool
         err isa Base.IOError && err.code == Base.UV_ENOENT || rethrow()
         return false
     end
+    # another reader's `touch` recreates a deleted entry as an empty file
+    filesize(output) > 0 || return false
     touch(entry)
     return true
 end
