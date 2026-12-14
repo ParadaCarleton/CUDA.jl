@@ -157,6 +157,85 @@ function priority_increment!(a, cycles)
     return
 end
 
+"""
+    context_after_disposal_wait(f, dev, ctx)
+
+Clear the thread's context while a sticky task waits for the disposal stream lock.
+Return the context current after the task calls `f`.
+"""
+function context_after_disposal_wait(f::F, dev::CuDevice, ctx::CuContext)::CuContext where {F}
+    disposal_lock = CUDACore.disposal_streams_lock
+    lock_waiters = disposal_lock.cond_wait
+    waiter = lock(disposal_lock) do
+        task = @async begin
+            CUDACore.task_local_state!(dev, ctx)
+            CUDACore.cuCtxSetCurrent(C_NULL)
+            f()
+            current_context()
+        end
+        queued = timedwait(30) do
+            lock(lock_waiters.lock) do
+                any(waiting -> waiting === task, lock_waiters.waitq)
+            end
+        end
+        @test queued === :ok
+        CUDACore.cuCtxSetCurrent(C_NULL)
+        task
+    end
+    return fetch(waiter)
+end
+
+"""
+    query_context_memory()
+
+Query device memory through a driver wrapper that prepares the task's context.
+"""
+query_context_memory() = CUDACore.cuMemGetInfo_v2(Ref{Csize_t}(), Ref{Csize_t}())
+
+@testset "a context lost while waiting to use it" begin
+    ctx = context()
+    CUDACore.disposal_stream(ctx)
+    @test context_after_disposal_wait(query_context_memory, device(), ctx) == ctx
+end
+
+if attribute(device(), CUDA.DEVICE_ATTRIBUTE_COMPUTE_MODE) != CUDA.COMPUTEMODE_EXCLUSIVE_PROCESS
+    @testset "initialize one disposal stream after a context loss" begin
+        dev = device()
+        original_ctx = context()
+        activate(original_ctx)
+        ctx = CuContext(dev)
+        pop!(CuContext)
+        try
+            if can_use_cupti()
+                creations = Threads.Atomic{Int}(0)
+                trace = CUPTI.CallbackConfig([CUPTI.CUPTI_CB_DOMAIN_DRIVER_API]) do _, id, data
+                    if id == UInt32(CUPTI.CUPTI_DRIVER_TRACE_CBID_cuStreamCreate) &&
+                       data.callbackSite == CUPTI.CUPTI_API_EXIT && data.context == ctx.handle
+                        Threads.atomic_add!(creations, 1)
+                    end
+                    return nothing
+                end
+                CUPTI.enable!(trace) do
+                    @test context_after_disposal_wait(query_context_memory, dev, ctx) == ctx
+                end
+                @test creations[] == 1
+            else
+                @test context_after_disposal_wait(query_context_memory, dev, ctx) == ctx
+            end
+
+            @testset "explicit context switch retains the native binding" begin
+                bound = context_after_disposal_wait(dev, original_ctx) do
+                    context!(ctx)
+                end
+                @test bound == ctx
+            end
+        finally
+            activate(original_ctx)
+            CUDA.unsafe_destroy!(ctx)
+        end
+    end
+end
+
 @testset "stream recycling" begin
     idle_limit = CUDACore.STREAM_POOL_IDLE
 

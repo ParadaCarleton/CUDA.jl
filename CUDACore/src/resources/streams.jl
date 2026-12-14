@@ -44,11 +44,30 @@ function disposal_stream(ctx::CuContext)
     start_retired_drainer()
     # forget the streams of destroyed contexts, which were destroyed along with them
     filter!(((other, _),) -> isvalid(other), disposal_streams)
-    context!(ctx) do
-      handle = Ref{CUstream}()
-      cuStreamCreate(handle, STREAM_NON_BLOCKING)
-      handle[]
-    end
+    create_disposal_stream(ctx)
+  end
+end
+
+"""
+    create_disposal_stream(ctx)
+
+Create a disposal stream with only the driver context bound.
+Bypass context preparation, which can ask for this same stream.
+Restore the driver's previous context on exit.
+"""
+function create_disposal_stream(ctx::CuContext)::CUstream
+  previous = Ref{CUcontext}()
+  cuCtxGetCurrent(previous)
+  changed_context = previous[] != ctx.handle
+  changed_context && activate(ctx)
+  try
+    handle = Ref{CUstream}()
+    res = @gcsafe_ccall libcuda.cuStreamCreate(handle::Ptr{CUstream},
+                                              STREAM_NON_BLOCKING::Cuint)::CUresult
+    res == SUCCESS || throw_api_error(res)
+    return handle[]
+  finally
+    changed_context && cuCtxSetCurrent(previous[])
   end
 end
 
