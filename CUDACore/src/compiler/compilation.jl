@@ -494,6 +494,41 @@ function check_parameter_memory(@nospecialize(job::CompilerJob))
     end
 end
 
+const PTXAS_CACHE_SECONDS = 30 * 24 * 60 * 60
+# tasks assemble concurrently, and `Scratch` records each lookup in a shared table
+const ptxas_cache_lock = ReentrantLock()
+
+"""
+    cached_ptxas(assemble, cache, key, output; now=time())
+
+Copy to `output` the file that an earlier call with the same `key` kept in `cache`.
+Without one, call `assemble()`, which writes `output`, and keep a copy.
+A miss also deletes the entries unused for 30 days.
+
+`key` holds everything that decides the `ptxas` output: the executable, its options and the PTX.
+`ptxas` takes most of the compile time of a large kernel.
+"""
+function cached_ptxas(assemble, cache::AbstractString, key::AbstractVector{<:AbstractString},
+                      output::AbstractString; now::Real=time())
+    entry = joinpath(cache, bytes2hex(sha256(join(key, '\0'))))
+    # another process may delete an entry at any time: `touch` then leaves an empty file
+    if filesize(entry) > 0
+        @debug "PTX compiler output read from $entry" _group=:CUDA
+        cp(entry, output; force=true)
+        touch(entry)
+    else
+        assemble()
+        for path in readdir(cache; join=true)
+            now - mtime(path) > PTXAS_CACHE_SECONDS && rm(path; force=true)
+        end
+        # another process may write the same entry, so publish it by a rename
+        partial = tempname(cache)
+        cp(output, partial)
+        mv(partial, entry; force=true)
+    end
+    return output
+end
+
 # assemble PTX code into a cubin, linking the device runtime if needed. this only runs
 # external tools on private temporary files, so it does not need `cufunction_lock`.
 function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt::Bool)
@@ -515,9 +550,7 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
     end
 
     # NOTE: we use tempname since mktemp doesn't support suffixes, and mktempdir is slow
-    ptx_input = tempname(cleanup=false) * ".ptx"
     ptxas_output = tempname(cleanup=false) * ".cubin"
-    write(ptx_input, asm)
 
     # we could use the driver's embedded JIT compiler, but that has several disadvantages:
     # 1. fixes and improvements are slower to arrive, by using `ptxas` we only need to
@@ -526,31 +559,36 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
     #    version, which is hard to correlate to PTX JIT improvements;
     # 3. if we want to be able to use newer (minor upgrades) of the CUDA toolkit on an
     #    older driver, we should use the newer compiler to ensure compatibility.
-    append!(ptxas_opts, [
-        "--verbose",
-        "--gpu-name", arch,
-        "--output-file", ptxas_output,
-        ptxas_flags...,
-        ptx_input
-    ])
-    proc, log = run_and_collect(`$(CUDA_Compiler.ptxas()::Cmd) $ptxas_opts`)
-    if !success(proc)
-        reason = proc.termsignal > 0 ? "ptxas received signal $(proc.termsignal)" :
-                                       "ptxas exited with code $(proc.exitcode)"
-        msg = "Failed to compile PTX code ($reason)"
-        msg *= "\nInvocation arguments: $(join(ptxas_opts, ' '))"
-        if !isempty(log)
-            msg *= "\n" * log
+    append!(ptxas_opts, ["--verbose", "--gpu-name", arch])
+    append!(ptxas_opts, ptxas_flags)
+    ptxas = CUDA_Compiler.ptxas()::Cmd
+    # a toolkit upgraded in place keeps its path, so the key also holds the file time
+    key = [ptxas.exec; string(mtime(first(ptxas.exec))); ptxas_opts; asm]
+    cache = Base.@lock ptxas_cache_lock @get_scratch!("ptxas")
+    cached_ptxas(cache, key, ptxas_output) do
+        local proc, log, reason, msg  # the linker step below has its own
+        ptx_input = tempname(cleanup=false) * ".ptx"
+        write(ptx_input, asm)
+        arguments = [ptxas_opts; "--output-file"; ptxas_output; ptx_input]
+        proc, log = run_and_collect(`$ptxas $arguments`)
+        if !success(proc)
+            reason = proc.termsignal > 0 ? "ptxas received signal $(proc.termsignal)" :
+                                           "ptxas exited with code $(proc.exitcode)"
+            msg = "Failed to compile PTX code ($reason)"
+            msg *= "\nInvocation arguments: $(join(arguments, ' '))"
+            if !isempty(log)
+                msg *= "\n" * log
+            end
+            msg *= "\nIf you think this is a bug, please file an issue and attach $(ptx_input)"
+            if parse(Bool, get(ENV, "BUILDKITE", "false"))
+                run(`buildkite-agent artifact upload $(ptx_input)`)
+            end
+            error(msg)
+        elseif !isempty(log)
+            @debug "PTX compiler log:\n" * log _group=:CUDA
         end
-        msg *= "\nIf you think this is a bug, please file an issue and attach $(ptx_input)"
-        if parse(Bool, get(ENV, "BUILDKITE", "false"))
-            run(`buildkite-agent artifact upload $(ptx_input)`)
-        end
-        error(msg)
-    elseif !isempty(log)
-        @debug "PTX compiler log:\n" * log _group=:CUDA
+        rm(ptx_input)
     end
-    rm(ptx_input)
 
     # link device libraries, if necessary
     #

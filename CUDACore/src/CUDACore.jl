@@ -47,6 +47,8 @@ else
 end
 
 import Preferences
+using Scratch: @get_scratch!
+using SHA: sha256
 import CUDA_Compiler_jll
 const local_compiler = CUDA_Compiler_jll.host_platform["cuda_local"] == "true"
 
