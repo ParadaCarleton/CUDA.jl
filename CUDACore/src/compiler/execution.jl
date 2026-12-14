@@ -218,13 +218,27 @@ end
 # Keep the pipeline behind one function barrier for type-unstable argument tuples.
 # Generated, to pass the arguments to `kernel_pipeline` without splatting them.
 @inline @generated function compile_and_launch(backend, f::F, args::Tuple, ::Val{launch},
-                                               launch_kwargs::NamedTuple,
-                                               compiler_kwargs::NamedTuple) where {F,launch}
+                                               kwargs::NamedTuple) where {F,launch}
     argexprs = [:(args[$i]) for i in 1:fieldcount(args)]
     quote
+        launch_kwargs, compiler_kwargs = route_kwargs(kwargs, Val(launch))
         kernel_pipeline(backend, f, Val(launch), $(argexprs...);
                         launch_kwargs, compiler_kwargs...)
     end
+end
+
+# split the keyword arguments of a host-side `@cuda` launch into launch and compiler keyword
+# arguments, validating them. for a `NamedTuple` this folds away at compile time. it isn't
+# done when expanding the macro, as the names of splatted keyword arguments aren't known.
+@inline function route_kwargs(kwargs::NamedTuple, ::Val{launch}) where {launch}
+    options, launch_kwargs, compiler_kwargs =
+        partition_kwargs(kwargs, MACRO_KWARGS, LAUNCH_KWARGS)
+    isempty(options) ||
+        throw(ArgumentError("@cuda keyword argument '$(first(keys(options)))' cannot be splatted"))
+    if !launch && !isempty(launch_kwargs)
+        throw(ArgumentError("@cuda with launch=false does not support launch-time keyword arguments; use them when calling the kernel"))
+    end
+    return launch_kwargs, compiler_kwargs
 end
 
 # forwards the arguments as a tuple, see `launch_tuple(::CuFunction, ...)`
@@ -269,10 +283,10 @@ end
 
 ## high-level @cuda interface
 
-const MACRO_KWARGS = [:dynamic, :launch, :backend]
-const COMPILER_KWARGS = [:kernel, :name, :always_inline, :debug_level, :minthreads, :maxthreads, :blocks_per_sm, :maxregs, :fastmath, :arch, :cap, :ptx, :codegen]
-const LAUNCH_KWARGS = [:cooperative, :dependent, :blocks, :threads, :clustersize, :shmem,
-                       :stream]
+const MACRO_KWARGS = (:dynamic, :launch, :backend)
+const COMPILER_KWARGS = [:kernel, :name, :always_inline, :debug_level, :minthreads, :maxthreads, :blocks_per_sm, :maxregs, :fastmath, :arch, :cap, :ptx, :codegen, :rdc, :ptxas_flags]
+const LAUNCH_KWARGS = (:cooperative, :dependent, :blocks, :threads, :clustersize, :shmem,
+                       :stream)
 
 
 """
@@ -301,100 +315,84 @@ Several keyword arguments are supported that influence the behavior of `@cuda`.
   [`dynamic_cufunction`](@ref)
 - arguments that influence kernel launch: see [`CUDACore.HostKernel`](@ref) and
   [`CUDACore.DeviceKernel`](@ref)
+
+Compiler and launch keyword arguments can also be splatted from a `NamedTuple` (or any
+other collection of keyword arguments), as in a function call:
+
+```julia
+config = (; threads=256, maxregs=32)
+@cuda blocks=4 config... kernel(a)
+```
+
+As in a function call, a keyword argument can only be written out once, and when a splat
+supplies one that also occurs elsewhere, the rightmost occurrence takes precedence. The
+`launch`, `dynamic` and `backend` keyword arguments cannot be splatted, and splatting is not
+supported with `dynamic=true`.
 """
 macro cuda(ex...)
-    # destructure the `@cuda` expression
-    call = ex[end]
-    kwargs = map(ex[1:end-1]) do kwarg
-        if kwarg isa Symbol
-            :($kwarg = $kwarg)
-        elseif Meta.isexpr(kwarg, :(=))
-            kwarg
-        else
-            throw(ArgumentError("Invalid keyword argument '$kwarg'"))
-        end
-    end
-
-    # destructure the kernel call
-    Meta.isexpr(call, :call) || throw(ArgumentError("second argument to @cuda should be a function call"))
-    f = call.args[1]
-    args = call.args[2:end]
-
-    code = quote end
-    vars, var_exprs = assign_args!(code, args)
-
-    # group keyword argument. Backend-specific compiler kwargs land in
-    # `other_kwargs` and are forwarded to `kernel_compile`; the backend
-    # validates them.
-    macro_kwargs, compiler_kwargs, call_kwargs, other_kwargs =
-        split_kwargs(kwargs, MACRO_KWARGS, COMPILER_KWARGS, LAUNCH_KWARGS)
+    p = parse_launch_macro(ex; name="@cuda", options=MACRO_KWARGS)
 
     # handle keyword arguments that influence the macro's behavior
-    dynamic = false
-    should_launch = true
-    backend_expr = :($LLVMBackend())
-    for kwarg in macro_kwargs
-        key::Symbol, val = kwarg.args
-        if key === :dynamic
-            isa(val, Bool) || throw(ArgumentError("`dynamic` keyword argument to @cuda should be a constant value"))
-            dynamic = val::Bool
-        elseif key === :launch
-            isa(val, Bool) || throw(ArgumentError("`launch` keyword argument to @cuda should be a constant value"))
-            should_launch = val::Bool
-        elseif key === :backend
-            backend_expr = val
-        else
-            throw(ArgumentError("Unsupported keyword argument '$key'"))
-        end
-    end
-    if !should_launch && !isempty(call_kwargs)
-        error("@cuda with launch=false does not support launch-time keyword arguments; use them when calling the kernel")
-    end
+    dynamic = get(p.options, :dynamic, false)
+    isa(dynamic, Bool) || throw(ArgumentError("`dynamic` keyword argument to @cuda should be a constant value"))
+    should_launch = get(p.options, :launch, true)
+    isa(should_launch, Bool) || throw(ArgumentError("`launch` keyword argument to @cuda should be a constant value"))
+    backend_expr = get(p.options, :backend, :($LLVMBackend()))
 
     # FIXME: macro hygiene wrt. escaping kwarg values (this broke with 1.5)
     #        we esc() the whole thing now, necessitating gensyms...
-    @gensym f_var kernel_args kernel_tt kernel backend backend_raw call
+    @gensym f_var kernel_args kernel_tt kernel backend backend_raw
     if dynamic
         # FIXME: we could probably somehow support kwargs with constant values by either
         #        saving them in a global Dict here, or trying to pick them up from the Julia
         #        IR when processing the dynamic parallelism marker
-        isempty(compiler_kwargs) || error("@cuda dynamic parallelism does not support compiler keyword arguments")
-        isempty(other_kwargs) ||
-            error("@cuda dynamic parallelism does not support backend-specific compiler keyword arguments")
+        for kwarg in p.kwargs
+            Meta.isexpr(kwarg, :(...)) &&
+                error("@cuda dynamic parallelism does not support splatted keyword arguments")
+            key = kwarg.args[1]
+            key in COMPILER_KWARGS &&
+                error("@cuda dynamic parallelism does not support compiler keyword arguments")
+            key in LAUNCH_KWARGS ||
+                error("@cuda dynamic parallelism does not support backend-specific compiler keyword arguments")
+        end
+        if !should_launch && !isempty(p.kwargs)
+            error("@cuda with launch=false does not support launch-time keyword arguments; use them when calling the kernel")
+        end
 
         # dynamic, device-side kernel launch
-        push!(code.args,
-            quote
-                # we're in kernel land already, so no need to cudaconvert arguments
-                $kernel_args = ($(var_exprs...),)
-                $kernel_tt = $argument_types($kernel_args)
-                $kernel = $dynamic_cufunction($f, $kernel_tt)
-                if $should_launch
-                    $launch_converted($kernel, $kernel_args; $(call_kwargs...))
-                end
-                $kernel
-             end)
+        code = quote
+            # we're in kernel land already, so no need to cudaconvert arguments
+            $kernel_args = ($(p.args...),)
+            $kernel_tt = $argument_types($kernel_args)
+            $kernel = $dynamic_cufunction($(p.callee), $kernel_tt)
+            if $should_launch
+                $launch_converted($kernel, $kernel_args; $(p.kwargs...))
+            end
+            $kernel
+        end
     else
-        # regular, host-side kernel launch
-        push!(code.args,
-            quote
-                # Accept either an `AbstractBackend` instance or a module
-                # providing `DefaultBackend()` (e.g. `backend=cuTile`).
-                # Inference folds the branch away on concretely-typed inputs.
-                $backend = let $backend_raw = $backend_expr
-                    $backend_raw isa $AbstractBackend ? $backend_raw : $backend_raw.DefaultBackend()
-                end
-                $f_var = $f
-                $kernel = $compile_and_launch($backend, $f_var, ($(var_exprs...),),
-                                              Val($should_launch), (; $(call_kwargs...)),
-                                              (; $(compiler_kwargs...), $(other_kwargs...)))
-                $kernel
-             end)
+        # regular, host-side kernel launch. the keyword arguments are evaluated together,
+        # as in a function call, and routed to the launch or the compiler at compile time.
+        # backend-specific compiler keyword arguments are forwarded to `kernel_compile`;
+        # the backend validates them.
+        code = quote
+            # Accept either an `AbstractBackend` instance or a module
+            # providing `DefaultBackend()` (e.g. `backend=cuTile`).
+            # Inference folds the branch away on concretely-typed inputs.
+            $backend = let $backend_raw = $backend_expr
+                $backend_raw isa $AbstractBackend ? $backend_raw : $backend_raw.DefaultBackend()
+            end
+            $f_var = $(p.callee)
+            $kernel = $compile_and_launch($backend, $f_var, ($(p.args...),),
+                                          $(Val(should_launch)), (; $(p.kwargs...)))
+            $kernel
+        end
     end
 
     # wrap everything in a let block so that temporary variables don't leak in the REPL
     return esc(quote
         let
+            $(p.bindings)
             $code
         end
     end)
@@ -764,9 +762,115 @@ end
     # finalize types
     call_tt = Base.to_tuple_type(call_t)
 
-    quote
-        cudacall_tuple(kernel.fun, $call_tt, ($(call_args...),); call_kwargs...)
+    launch = :(cudacall_tuple(kernel.fun, $call_tt, ($(call_args...),); call_kwargs...))
+    kernel <: HostKernel || return launch
+
+    # kernels may take some arguments as a pointer to a copy in device memory. the spill
+    # plan identifies those by their position in `sig`, so map that to their parameter
+    # (and its size, to check the plan against).
+    slots = Tuple{Int,Int}[]
+    slot = 1    # (the kernel state)
+    for passed in to_pass
+        if passed
+            slot += 1
+            T = call_t[slot]
+            push!(slots, (slot, isbitstype(T) ? sizeof(T) : -1))
+        else
+            push!(slots, (0, -1))
+        end
     end
+    slots = Tuple(slots)
+    quote
+        plan = kernel.param_spill
+        if plan === nothing
+            $launch
+        else
+            cudacall_spilled(kernel.fun, $call_tt, ($(call_args...),), plan, $slots;
+                             call_kwargs...)
+        end
+    end
+end
+
+
+## arguments passed through device memory
+#
+# arguments that don't fit in the parameter space of a kernel launch are passed as a pointer
+# to a copy in device memory (see `GPUCompiler.ParamSpillPlan`). every launch uploads its
+# own copy: the kernel assumes it is immutable for the duration of the launch, so it can't
+# be reused or modified while the kernel runs.
+
+# like `cudacall_tuple`, converting and packing the arguments the same way
+function cudacall_spilled(f::CuFunction, types::Type, args::Tuple,
+                          plan::GPUCompiler.ParamSpillPlan, slots::Tuple; kwargs...)
+    convert_arguments(types, args) do converted
+        pack_arguments(converted) do kernelParams
+            GC.@preserve kernelParams begin
+                params = Base.unsafe_convert(Ptr{Ptr{Cvoid}}, kernelParams)
+                launch_spilled(f, params, length(args), plan, slots; kwargs...)
+            end
+        end
+    end
+end
+
+# launch `f` with the packed parameters `params`, after replacing the spilled ones with a
+# pointer to a copy in device memory. kept out of line and not specialized, as this doesn't
+# depend on the argument types.
+@noinline function launch_spilled(f::CuFunction, params::Ptr{Ptr{Cvoid}}, nparams::Int,
+                                  plan::GPUCompiler.ParamSpillPlan, @nospecialize(slots::Tuple);
+                                  stream::CuStream=stream(), kwargs...)
+    # lay out the copies in a single allocation
+    offsets = Vector{Int}(undef, length(plan.spilled))
+    nbytes = 0
+    for (i, param) in enumerate(plan.spilled)
+        slot, size = slots[param.position]
+        size == param.size || error("Kernel parameter $slot takes $size bytes, " *
+                                    "but its spill plan expects $(param.size) bytes")
+        nbytes = cld(nbytes, param.align) * param.align
+        offsets[i] = nbytes
+        nbytes += param.size
+    end
+    host = Vector{UInt8}(undef, nbytes)
+    GC.@preserve host for (i, param) in enumerate(plan.spilled)
+        src = convert(Ptr{UInt8}, unsafe_load(params, slots[param.position][1]))
+        unsafe_copyto!(pointer(host, offsets[i] + 1), src, param.size)
+    end
+
+    # a graph that CUDA.jl captures keeps the copy alive, and copies a snapshot of the host
+    # memory to it whenever the graph is launched (see `stage_host_memory`)
+    capturing = is_capturing(stream)
+    if capturing && current_capture(stream) === nothing
+        throw(CaptureError("cannot launch a kernel that takes arguments through memory while capturing a graph using the driver API"))
+    end
+
+    check_owned(stream)
+    buf = pool_alloc(DeviceMemory, nbytes, (; active_state()..., stream))
+    try
+        with_ordered_managed((buf,); stream) do
+            base = convert(CuPtr{UInt8}, buf.mem)
+            # (allocations are aligned to at least 256 bytes)
+            for (i, param) in enumerate(plan.spilled)
+                UInt(base + offsets[i]) % param.align == 0 ||
+                    error("Cannot align an argument to $(param.align) bytes")
+            end
+            # (the driver stages pageable memory before the copy returns, as the copy of
+            # an `Array` to a `CuArray` relies on, so `host` doesn't need to outlive this)
+            GC.@preserve host unsafe_copyto!(base, pointer(host), nbytes; stream, async=true)
+
+            pointers = Vector{Ptr{Cvoid}}(undef, nparams)
+            unsafe_copyto!(pointer(pointers), params, nparams)
+            copies = Vector{CuPtr{Cvoid}}(undef, length(plan.spilled))
+            for (i, param) in enumerate(plan.spilled)
+                copies[i] = base + offsets[i]
+                pointers[slots[param.position][1]] = pointer(copies, i)
+            end
+            GC.@preserve pointers copies begin
+                launch_packed(f, pointer(pointers); stream, kwargs...)
+            end
+        end
+    finally
+        pool_free(buf)
+    end
+    return
 end
 
 
@@ -780,7 +884,11 @@ struct HostKernel{F,TT} <: AbstractKernel{F,TT}
     f::F
     fun::CuFunction
     state::KernelState
+    # the arguments the kernel takes as a pointer to a copy in device memory, if any
+    param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}
 end
+HostKernel{F,TT}(f, fun::CuFunction, state::KernelState) where {F,TT} =
+    HostKernel{F,TT}(f, fun, state, nothing)
 
 @doc (@doc AbstractKernel) HostKernel
 
@@ -887,6 +995,15 @@ The following keyword arguments are supported:
   back-end) or `:nvvm` (NVIDIA's libNVVM, which requires CUDA 13.5). Defaults to the
   `codegen` preference, or `:nvptx`. `:nvvm` does not support `ptx`, as it always targets
   the newest PTX ISA.
+- `rdc`: compile the kernel as relocatable device code (like `nvcc -rdc=true`) and link it
+  with `nvlink`. Functions that are not inlined can then get their own register
+  allocation instead of sharing the kernel's. This can avoid spills in a register-heavy
+  callee, at the cost of saving registers around each call, but the kernel's register
+  count can also increase, which can reduce occupancy. Defaults to `false`.
+- `ptxas_flags`: extra command-line flags for `ptxas`, as a `Cmd` (e.g.
+  ``ptxas_flags=`--warn-on-spills` ``) or a vector of strings. Defaults to the
+  `ptxas_flags` preference, or no flags. Meant for experimenting: flags that conflict
+  with the ones CUDA.jl passes itself are not supported.
 
 The output of this function is automatically cached, i.e. you can simply call `cufunction`
 in a hot path without degrading performance. New code will be generated automatically, when
@@ -894,10 +1011,20 @@ when function changes, or when different types or keyword arguments are provided
 """
 function cufunction(f::F, tt::TT=Tuple{}; kwargs...) where {F,TT}
     kw = values(kwargs)
-    fun, state = GPUCompiler.cached_lookup(KernelLinker(F, tt, kw),
-                                           Tuple{CuFunction,KernelState}, F, tt,
-                                           (context(), kw))
-    return HostKernel{F,tt}(f, fun, state)
+    # (the cache keeps the keywords as its key, so it can't hold on to a mutable flag vector)
+    if haskey(kw, :ptxas_flags)
+        kw = merge(kw, (; ptxas_flags=ptxas_flags_tuple(kw.ptxas_flags)))
+    end
+    linked = GPUCompiler.cached_lookup(KernelLinker(F, tt, kw), LinkedKernel, F, tt,
+                                       (context(), kw))
+    return HostKernel{F,tt}(f, linked.fun, linked.state, linked.param_spill)
+end
+
+# a kernel loaded in a context, as `cufunction` caches it
+struct LinkedKernel
+    fun::CuFunction
+    state::KernelState
+    param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}
 end
 
 # what `cufunction` calls when the kernel isn't cached: a callable struct rather than a
@@ -934,7 +1061,7 @@ function cufunction_link(source::Core.MethodInstance; kwargs...)
         # persisted; the scan is almost always over a single entry (one `===` comparison).
         ctx = cuda.context
         for (cached_ctx, fun, state) in res.kernels
-            cached_ctx === ctx && return fun, state
+            cached_ctx === ctx && return LinkedKernel(fun, state, res.param_spill)
         end
         fun = link_kernel(res.image::Vector{UInt8}, res.entry::String, res.relocations)
         record_link!()
@@ -946,7 +1073,7 @@ function cufunction_link(source::Core.MethodInstance; kwargs...)
         if ccall(:jl_generating_output, Cint, ()) != 1
             push!(res.kernels, (ctx, fun, state))
         end
-        return fun, state
+        return LinkedKernel(fun, state, res.param_spill)
     end
 end
 

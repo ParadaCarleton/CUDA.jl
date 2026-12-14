@@ -2,14 +2,35 @@
 
 abstract type AbstractCUDACompilerParams <: AbstractCompilerParams end
 
+# extra flags for `ptxas`, as a tuple: GPUCompiler compares parameters with `===`, and the
+# kernel cache keeps the flags it was looked up with, which must not change afterwards
+ptxas_flags_tuple(flags::Tuple{Vararg{String}}) = flags
+ptxas_flags_tuple(flags::Cmd) = Tuple(flags.exec)::Tuple{Vararg{String}}
+ptxas_flags_tuple(flags::AbstractVector{<:AbstractString}) =
+    Tuple(String.(flags))::Tuple{Vararg{String}}
+ptxas_flags_tuple(flags) =
+    throw(ArgumentError("`ptxas_flags` must be a `Cmd` or a vector of strings; got $(repr(flags))"))
+
+# the default, parsed like a shell command line (as Julia does with `JULIA_EDITOR`). read at
+# load time, so that changing it also recompiles the kernels that package images hold.
+const default_ptxas_flags = let str = Preferences.@load_preference("ptxas_flags", "")
+    str isa String ||
+        error("invalid ptxas_flags preference $(repr(str)): expected a string of flags")
+    Tuple(Base.shell_split(str))::Tuple{Vararg{String}}
+end
+
 Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     sm::SMVersion
     ptx::VersionNumber
+    rdc::Bool = false
+    ptxas_flags::Tuple{Vararg{String}} = default_ptxas_flags
 end
 
 function Base.hash(params::CUDACompilerParams, h::UInt)
     h = hash(params.sm, h)
     h = hash(params.ptx, h)
+    h = hash(params.rdc, h)
+    h = hash(params.ptxas_flags, h)
 
     return h
 end
@@ -101,11 +122,10 @@ function GPUCompiler.finish_module!(@nospecialize(job::AnyCUDAJob),
         src = GPUCompiler.generic_methodinstance(
             ft, tt, job.world; method_table_view=GPUCompiler.method_table_view(job))
         cfg = CompilerConfig(job.config; kernel=false, name=nothing)
-        job = CompilerJob(src, cfg, job.world)
-        id = length(GPUCompiler.deferred_codegen_jobs) + 1
-        GPUCompiler.deferred_codegen_jobs[id] = job
+        rng_job = CompilerJob(src, cfg, job.world)
 
-        # generate IR for calls to `deferred_codegen` and the resulting function pointer
+        # call `initialize_rng_state()` in a new entry block. it returns nothing: inferring
+        # its return type natively would leave host code for it in sysimages.
         top_bb = first(entry.blocks)
         bb = BasicBlock(LLVM.before(top_bb), "initialize_rng")
         @dispose builder=IRBuilder() begin
@@ -116,30 +136,12 @@ function GPUCompiler.finish_module!(@nospecialize(job::AnyCUDAJob),
                 builder.debug_location = DILocation(0, 0, subprogram)
             end
 
-            # call the `deferred_codegen` marker function, which returns a `Ptr{Cvoid}`
-            T_ptr = convert(LLVMType, Ptr{Cvoid})
-            T_id = convert(LLVMType, Int)
-            deferred_codegen_ft = LLVM.FunctionType(T_ptr, [T_id])
-            deferred_codegen = get!(mod.functions, "deferred_codegen") do
-                LLVM.Function(mod, "deferred_codegen", deferred_codegen_ft)
-            end
-            fptr = call!(builder, deferred_codegen_ft, deferred_codegen, [ConstantInt(id)])
-
-            # call the `initialize_rng_state` function, which returns nothing. inferring
-            # its return type natively would leave host code for it in sysimages.
             llvm_ft = LLVM.FunctionType(LLVM.VoidType())
-            T_fptr = LLVM.PointerType(llvm_ft)
-            fptr = if T_ptr isa LLVM.IntegerType     # Julia < 1.12 lowers `Ptr` to integers
-                inttoptr!(builder, fptr, T_fptr)
-            else
-                pointercast!(builder, fptr, T_fptr)
-            end
+            fptr = GPUCompiler.deferred_codegen!(builder, rng_job)
+            fptr = pointercast!(builder, fptr, LLVM.PointerType(llvm_ft))
             call!(builder, llvm_ft, fptr)
             br!(builder, top_bb)
         end
-
-        # XXX: put some of the above behind GPUCompiler abstractions
-        #      (e.g., a compile-time version of `deferred_codegen`)
     end
     return entry
 end
@@ -204,13 +206,15 @@ mutable struct CUDACompilerResults
     entry::Union{Nothing,String}
     relocations::GPUCompiler.Relocations
     exception_sites::Vector{GPUCompiler.ExceptionSite}
+    # which arguments the kernel takes as a pointer to a copy in device memory
+    param_spill::Union{Nothing,GPUCompiler.ParamSpillPlan}
 
     # session-local kernel handles and their state, linear-scanned by context; usually holds
     # a single entry
     kernels::Vector{Tuple{CuContext,CuFunction,KernelState}}
 
     CUDACompilerResults() = new(nothing, nothing, GPUCompiler.Relocations(),
-                                GPUCompiler.ExceptionSite[],
+                                GPUCompiler.ExceptionSite[], nothing,
                                 Tuple{CuContext,CuFunction,KernelState}[])
 end
 
@@ -283,7 +287,9 @@ end
 @noinline function _compiler_config(dev; kernel=true, name=nothing, always_inline=false,
                                          debug_level=Base.JLOptions().debug_level,
                                          arch=nothing, cap=nothing, ptx=nothing,
-                                         codegen=default_codegen, kwargs...)
+                                         codegen=default_codegen, rdc=false,
+                                         ptxas_flags=default_ptxas_flags,
+                                         kernel_param_budget=nothing, kwargs...)
     codegen in (:nvptx, :nvvm) ||
         throw(ArgumentError("`codegen` must be one of :nvptx, :nvvm; got $(repr(codegen))"))
 
@@ -355,9 +361,25 @@ end
     target = PTXCompilerTarget(; cap=base_version(llvm_sm), ptx=llvm_ptx,
                                  feature_set=llvm_sm.feature_set, backend=codegen,
                                  system_atomics, debuginfo=true, kwargs...)
-    params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx)
-    CompilerConfig(target, params; kernel, name, always_inline, debug_level)
+    ptxas_flags = ptxas_flags_tuple(ptxas_flags)
+    params = CUDACompilerParams(; sm=ptxas_sm, ptx=ptxas_ptx, rdc, ptxas_flags)
+
+    # arguments that don't fit the parameter space are passed through device memory (which
+    # keeps a launch with `dependent=true` from overlapping with the preceding kernel).
+    # the `kernel_param_budget` keyword lowers the limit; it is internal, for testing.
+    limit = param_limit(ptxas_sm, ptxas_ptx)
+    if kernel_param_budget === nothing
+        kernel_param_budget = kernel ? limit : nothing
+    elseif !(kernel_param_budget isa Integer && 1 <= kernel_param_budget <= limit)
+        throw(ArgumentError("`kernel_param_budget` must be an integer between 1 and $limit"))
+    end
+    CompilerConfig(target, params; kernel, name, always_inline, debug_level,
+                   kernel_param_budget)
 end
+
+# the number of bytes the parameters of a kernel can take
+param_limit(sm::SMVersion, ptx::VersionNumber) =
+    base_version(sm) >= v"7.0" && ptx >= v"8.1" ? 32764 : 4096
 
 # does the host-side layout of an argument type match the device-side one?
 #
@@ -420,14 +442,12 @@ device_compatible_layout(@nospecialize(T)) =
 function compile(@nospecialize(job::CompilerJob))
     ptx = emit_ptx(job)
     image = assemble(job, ptx.asm, ptx.needs_cudadevrt)
-    return (; image, ptx.entry, ptx.relocations, ptx.exception_sites)
+    return (; image, ptx.entry, ptx.relocations, ptx.exception_sites, ptx.param_spill)
 end
 
 # check that the kernel can be launched, and lower it to PTX
 function emit_ptx(@nospecialize(job::CompilerJob))
-    # before code generation, which can fail on oversized parameters with a less helpful
-    # message (libNVVM does)
-    check_parameter_memory(job)
+    check_argument_layout(job)
 
     # inspect the IR while GPUCompiler keeps it (and its context) alive
     function inspect(asm, meta)
@@ -444,66 +464,56 @@ function emit_ptx(@nospecialize(job::CompilerJob))
         needs_cudadevrt = !isempty(setdiff(map(f -> f.name, undefined_fs), intrinsic_fns))
 
         (; asm, entry=meta.entry.name, meta.relocations, meta.exception_sites,
-           needs_cudadevrt)
+           meta.param_spill, needs_cudadevrt)
     end
-    return invoke_frozen(GPUCompiler.compile, inspect, :asm, job)
+    try
+        return invoke_frozen(GPUCompiler.compile, inspect, :asm, job)
+    catch err
+        err isa GPUCompiler.ParamBudgetError || rethrow()
+        throw_param_budget_error(job, err)
+    end
 end
 
-function check_parameter_memory(@nospecialize(job::CompilerJob))
-    sm_param = job.config.params.sm
-    ptx_param = job.config.params.ptx
-    cap = base_version(sm_param)
-    arch = cpu_name(sm_param)
-
-    # concretely typed: reducing over an abstract array (`sum` below) has edges to GPUArrays'
-    # methods, whose invalidation discards the precompiled compiler
-    argtypes = filter(Type[KernelState, job.source.specTypes.parameters...]) do dt
-        !isghosttype(dt) && !Core.Compiler.isconstType(dt)
-    end
-    for dt in argtypes
+function check_argument_layout(@nospecialize(job::CompilerJob))
+    for dt in (KernelState, job.source.specTypes.parameters...)
+        (isghosttype(dt) || Core.Compiler.isconstType(dt)) && continue
         if !device_compatible_layout(dt)
             error("Kernel argument of type $dt references 128-bit integer fields. This is only supported on Julia 1.12 or later.")
         end
     end
-    param_usage = sum(aligned_sizeof, argtypes)
-    param_limit = 4096
-    if cap >= v"7.0" && ptx_param >= v"8.1"
-        param_limit = 32764
+end
+
+@noinline function throw_param_budget_error(@nospecialize(job::CompilerJob),
+                                            err::GPUCompiler.ParamBudgetError)
+    sm = job.config.params.sm
+    ptx = job.config.params.ptx
+    limit = param_limit(sm, ptx)
+    source = err.budget == limit ? "$(cpu_name(sm)) / PTX v$(ptx.major).$(ptx.minor)" :
+                                   "`kernel_param_budget`"
+    msg = """Kernel invocation uses too much parameter memory.
+             $(Base.format_bytes(err.plan.param_size)) exceeds the $(Base.format_bytes(err.budget)) limit imposed by $source"""
+    msg *= isempty(err.plan.spilled) ? ".\n" :
+           ", also when passing some arguments through device memory.\n"
+    msg *= "\n" * err.details
+    if err.budget == limit < param_limit(sm, v"8.1") &&
+       err.plan.param_size <= param_limit(sm, v"8.1")
+        msg *= "\nNote: use a newer CUDA to support more parameters on your device.\n"
     end
-    if param_usage > param_limit
-        msg = """Kernel invocation uses too much parameter memory.
-                 $(Base.format_bytes(param_usage)) exceeds the $(Base.format_bytes(param_limit)) limit imposed by $(arch) / PTX v$(ptx_param.major).$(ptx_param.minor)."""
+    error(msg)
+end
 
-        try
-            details = "\n\nRelevant parameters:"
-
-            source_types = job.source.specTypes.parameters
-            source_argnames = Base.method_argnames(job.source.def)
-            while length(source_argnames) < length(source_types)
-                # this is probably due to a trailing vararg; repeat its name
-                push!(source_argnames, source_argnames[end])
-            end
-
-            for (i, typ) in enumerate(source_types)
-                typ = typ::Type
-                if isghosttype(typ) || Core.Compiler.isconstType(typ)
-                    continue
-                end
-                name = source_argnames[i]
-                details *= "\n  [$(i-1)] $name::$typ uses $(Base.format_bytes(aligned_sizeof(typ)))"
-            end
-            details *= "\n"
-
-            if cap >= v"7.0" && ptx_param < v"8.1" && param_usage < 32764
-                details *= "\nNote: use a newer CUDA to support more parameters on your device.\n"
-            end
-
-            msg *= details
-        catch err
-            @error "Failed to analyze kernel parameter usage; please file an issue with a reproducer."
-        end
-        error(msg)
+# tell users (with `JULIA_DEBUG=CUDACore`) which arguments a kernel takes through device
+# memory, as every launch of it then allocates and uploads a copy of them
+@noinline function log_param_spill(@nospecialize(job::CompilerJob),
+                                   plan::GPUCompiler.ParamSpillPlan)
+    types = Base.unwrap_unionall(job.source.specTypes).parameters
+    lines = map(plan.spilled) do param
+        what = param.position == 1 ? "the function" : "argument $(param.position - 1)"
+        how = param.copied ? ", which the kernel copies to the stack" : ""
+        "  - $what ($(types[param.position])): $(Base.format_bytes(param.size))$how"
     end
+    @debug """Kernel $(job.source) passes $(length(plan.spilled)) of its arguments through device memory, as they don't fit in $(Base.format_bytes(job.config.kernel_param_budget)) of parameters:
+              $(join(lines, '\n'))""" _group=:CUDA
 end
 
 # assemble PTX code into a cubin, linking the device runtime if needed. this only runs
@@ -521,7 +531,8 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
         push!(nvlink_opts, "--debug")
     end
     ## relocatable device code
-    if needs_cudadevrt
+    rdc = needs_cudadevrt || job.config.params.rdc
+    if rdc
         push!(ptxas_opts, "--compile-only")
     end
 
@@ -541,6 +552,7 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
         "--verbose",
         "--gpu-name", arch,
         "--output-file", ptxas_output,
+        job.config.params.ptxas_flags...,
         ptx_input
     ])
     proc, log = run_and_collect(`$(CUDA_Compiler.ptxas()::Cmd) $ptxas_opts`)
@@ -565,10 +577,11 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
     # link device libraries, if necessary
     #
     # this requires relocatable device code, which prevents certain optimizations and
-    # hurts performance. as such, we only do so when absolutely necessary.
+    # usually hurts performance. as such, we only do so when absolutely necessary, or when
+    # requested with `rdc=true`.
     # TODO: try LTO, `--link-time-opt --nvvmpath /opt/cuda/nvvm`.
     #       fails with `Ignoring -lto option because no LTO objects found`
-    if !needs_cudadevrt
+    if !rdc
         image = read(ptxas_output)
         rm(ptxas_output)
         return image
@@ -702,6 +715,10 @@ end
         res.entry = ptx.entry
         res.relocations = ptx.relocations
         res.exception_sites = ptx.exception_sites
+        # (kernels that fit their parameter budget take all arguments by value)
+        plan = ptx.param_spill
+        res.param_spill = plan === nothing || isempty(plan.spilled) ? nothing : plan
+        res.param_spill === nothing || log_param_spill(job, res.param_spill)
         res.image = image
         return res
     finally

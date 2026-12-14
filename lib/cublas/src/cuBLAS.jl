@@ -193,7 +193,7 @@ function xt_handle()
 
         # if we're using the stream-ordered allocator,
         # make sure allocations are visible on all devices
-        async_devs = filter(memory_pools_supported, xt_devices())
+        async_devs = filter(CUDACore.stream_ordered, xt_devices())
         for dev in async_devs
             other_devs = filter(!isequal(dev), async_devs)
             # only grant access to peer-capable devices: cuMemPoolSetAccess on a
@@ -370,6 +370,7 @@ function __init__()
     CUDACore.register_reclaimable!(state_cache)
     CUDACore.register_reclaimable!(xt_state_cache)
 
+    status_api[] = version() >= v"11.6.1"
     _initialized[] = true
 end
 

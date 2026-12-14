@@ -25,7 +25,8 @@ if :NVPTX in LLVM.backends() && CUDA_Compiler.is_available()
             llvm_ptx, ptxas_ptx = default_ptx_versions(llvm_support, ptxas_support)
 
             target = PTXCompilerTarget(; cap=base_version(llvm_sm), ptx=llvm_ptx, debuginfo=true)
-            params = CUDACompilerParams(; sm=llvm_sm, ptx=ptxas_ptx)
+            # (without the `ptxas_flags` preference, which shouldn't break precompilation)
+            params = CUDACompilerParams(; sm=llvm_sm, ptx=ptxas_ptx, ptxas_flags=())
             config = CompilerConfig(target, params; kernel=true, name=nothing, always_inline=false)
 
             tt = Tuple{CuDeviceArray{Float32,1,AS.Global}}
@@ -62,6 +63,19 @@ precompile(Tuple{typeof(active_state)})
 precompile(Tuple{typeof(compiler_config), CuDevice})
 precompile(Tuple{typeof(Core.kwcall), @NamedTuple{kernel::Bool}, typeof(compiler_config),
                  CuDevice})
+
+# called from inside CUDA libraries' calls, where compiling them would allocate and lock
+for stream in (CUstream, Ptr{Cvoid})
+    precompile(Tuple{typeof(try_pool_alloc), Csize_t, stream})
+    precompile(Tuple{typeof(try_pool_free), CuPtr{Cvoid}, Csize_t, stream})
+end
+
+# releasing retired resources periodically, in a task of its own. that also releases the
+# memory freed outside of a pool, by synchronizing an event (see `record_free_events`).
+precompile(Tuple{typeof(drain_retired_periodically)})
+precompile(Tuple{typeof(run_release),
+                 ReleaseAction{typeof(synchronize_and_finalize), CuEvent}})
+precompile(Tuple{typeof(synchronize_and_finalize), CuEvent})
 
 # scalar reference (used by cuBLAS for alpha/beta parameters)
 precompile(Tuple{Type{CuRefValue{Float32}}, Float32})

@@ -56,6 +56,11 @@ end
     @cuda clustersize=1 dummy()
     @cuda clustersize=(1,1) dummy()
     @cuda clustersize=(1,1,1) dummy()
+
+    config = (; threads=1, blocks=1)
+    @cuda config... dummy()
+    @cuda blocks=1 (; threads=(1,1), maxthreads=1)... dummy()
+    @test_throws "exceeds kernel limit" @cuda (; threads=2, maxthreads=1)... dummy()
 end
 
 
@@ -304,6 +309,71 @@ end
 end
 
 
+@testset "ptxas flags" begin
+    function ptxas_kernel(a)
+        i = threadIdx().x
+        @inbounds a[i] += one(eltype(a))
+        return
+    end
+
+    a = CuArray(Float32.(1:32))
+    @cuda threads=32 ptxas_flags=`--warn-on-spills` ptxas_kernel(a)
+    @cuda threads=32 ptxas_flags=["--warn-on-spills", "--opt-level", "1"] ptxas_kernel(a)
+    @test Array(a) == Float32.(3:34)
+
+    # the flags are part of the cache key
+    flagged = @cuda launch=false ptxas_flags=`--opt-level 1` ptxas_kernel(a)
+    @test flagged !== @cuda launch=false ptxas_flags=String[] ptxas_kernel(a)
+    @test flagged === @cuda launch=false ptxas_flags=["--opt-level", "1"] ptxas_kernel(a)
+    flags = ["--opt-level", "2"]
+    before = @cuda launch=false ptxas_flags=flags ptxas_kernel(a)
+    flags[2] = "3"
+    @test before !== @cuda launch=false ptxas_flags=flags ptxas_kernel(a)
+
+    # they reach ptxas
+    err = try
+        @cuda launch=false ptxas_flags=`--not-a-ptxas-flag` ptxas_kernel(a)
+        nothing
+    catch err
+        err
+    end
+    @test err isa ErrorException && occursin("--not-a-ptxas-flag", err.msg)
+
+    # a string would be ambiguous: one flag, or a command line?
+    @test_throws ArgumentError @cuda launch=false ptxas_flags="--warn-on-spills" ptxas_kernel(a)
+end
+
+
+@testset "relocatable device code" begin
+    @noinline rdc_increment(x) = x + one(x)
+    function rdc_kernel(a)
+        i = threadIdx().x
+        @inbounds a[i] = rdc_increment(a[i])
+        return
+    end
+
+    a = CuArray(Float32.(1:32))
+    @cuda threads=32 rdc=true rdc_kernel(a)
+    @test Array(a) == Float32.(2:33)
+
+    # the option is part of the cache key
+    relocatable = @cuda launch=false rdc=true rdc_kernel(a)
+    whole = @cuda launch=false rdc_kernel(a)
+    @test relocatable !== whole
+
+    # only kernels compiled with the option (or using the device runtime) go through nvlink
+    rdc_linked(a) = (rdc_kernel(a); return)
+    @test_logs (:debug, r"PTX linker info log") min_level=Base.CoreLogging.Debug match_mode=:any begin
+        @cuda launch=false rdc=true rdc_linked(a)
+    end
+    rdc_whole(a) = (rdc_kernel(a); return)
+    logs, _ = Test.collect_test_logs(min_level=Base.CoreLogging.Debug) do
+        @cuda launch=false rdc_whole(a)
+    end
+    @test !any(log -> occursin("PTX linker info log", string(log.message)), logs)
+end
+
+
 @testset "launch failure: opt-in shmem + thread overrun" begin
     # A non-SMEM launch failure on a kernel that opted into dynamic SMEM beyond
     # the non-opt-in ceiling must report the real cause, not a spurious "exceeds
@@ -362,6 +432,9 @@ end
     end
     lowered = only(code_lowered(reassigned_launch_kwarg, Tuple{}))
     @test !occursin("Core.Box", sprint(show, lowered))
+
+    splatted(config) = @cuda config... dummy()
+    @inferred splatted((; threads=1, maxthreads=1))
 end
 
 
@@ -460,6 +533,52 @@ end
     # so wrap in @macroexpand to defer)
     @test_throws "does not support backend-specific" begin
         @macroexpand @cuda dynamic=true opt_level=2 dummy()
+    end
+
+    # splatted kwargs are split into compiler and launch kwargs at run time
+    hints = (; opt_level=2, threads=16)
+    @cuda backend=BackendStub hints... dummy()
+    @test BackendStub.last_kwargs[] == (opt_level=2,)
+    @test BackendStub.last_launch_kwargs[] == (threads=16,)
+    @cuda backend=BackendStub threads=8 hints... opt_level=3 dummy()
+    @test BackendStub.last_kwargs[] == (opt_level=3,)
+    @test BackendStub.last_launch_kwargs[] == (threads=16,)
+    @cuda backend=BackendStub pairs((; num_ctas=1))... dummy()
+    @test BackendStub.last_kwargs[] == (num_ctas=1,)
+    @test BackendStub.last_launch_kwargs[] == (;)
+
+    # ... evaluated once, in order
+    order = Symbol[]
+    @cuda(backend=BackendStub, opt_level=(push!(order, :opt_level); 1),
+          threads=(push!(order, :threads); 1), (push!(order, :hints); hints)...,
+          blocks=(push!(order, :blocks); 1), dummy())
+    @test order == [:opt_level, :threads, :hints, :blocks]
+    @test BackendStub.last_kwargs[] == (opt_level=2,)
+    @test BackendStub.last_launch_kwargs[] == (threads=16, blocks=1)
+    empty!(order)
+    @cuda(backend=BackendStub, opt_level=(push!(order, :opt_level); 1),
+          threads=(push!(order, :threads); 1), dummy())
+    @test order == [:opt_level, :threads]
+
+    k = @cuda launch=false backend=BackendStub (; opt_level=1)... dummy()
+    @test k isa BackendStub.Kernel
+    @test BackendStub.last_kwargs[] == (opt_level=1,)
+    @test_throws "launch=false does not support launch-time" begin
+        @cuda launch=false backend=BackendStub hints... dummy()
+    end
+    @test_throws "launch=false does not support launch-time" begin
+        @cuda launch=false backend=BackendStub threads=1 dummy()
+    end
+    @test_throws "'launch' cannot be splatted" @cuda (; launch=false)... dummy()
+    @test_throws "'backend' cannot be splatted" @cuda (; backend=BackendStub)... dummy()
+    @test_throws "does not support splatted" begin
+        @macroexpand @cuda dynamic=true hints... dummy()
+    end
+
+    # the expansion doesn't depend on bindings in the caller's scope
+    let Val(x) = error("caller's Val")
+        @cuda backend=BackendStub dummy()
+        @cuda backend=BackendStub hints... dummy()
     end
 end
 
@@ -731,6 +850,57 @@ end
 
     @cuda kernel(arr, x)
     @test Array(arr)[] == imag(x)
+end
+
+
+@testset "dynamically indexed arguments" begin
+    # aggregate arguments are read in parameter space, also when indexed dynamically
+    function select_kernel(out, t, u)
+        i = threadIdx().x
+        v = isodd(i) ? t : u
+        @inbounds out[i] = t[i] + v[length(t) + 1 - i]
+        return
+    end
+    t = ntuple(Float32, 64)
+    u = ntuple(i -> -Float32(i), 64)
+    out = CUDA.zeros(Float32, 64)
+    @cuda threads=64 select_kernel(out, t, u)
+    @test Array(out) == [t[i] + (isodd(i) ? t : u)[65 - i] for i in 1:64]
+
+    function kernel(out, t)
+        i = threadIdx().x
+        @inbounds out[i] = t[i]
+        return
+    end
+    t = ntuple(Float32, 256)
+    out = CUDA.zeros(Float32, 256)
+    @cuda threads=256 kernel(out, t)
+    @test Array(out) == collect(t)
+
+    # also when passed to a function that isn't inlined
+    @noinline child(t, i) = @inbounds t[i]
+    function call_kernel(out, t, i)
+        @inbounds out[threadIdx().x] = child(t, i + threadIdx().x)
+        return
+    end
+    @cuda threads=32 call_kernel(out, t, 16)
+    @test Array(out)[1:32] == collect(t[17:48])
+
+    # swapping arguments in a loop
+    function pingpong_kernel(a, b, n)
+        i = threadIdx().x
+        src, dst = a, b
+        for _ in 1:n
+            @inbounds dst[i] = src[i] + 1f0
+            src, dst = dst, src
+        end
+        return
+    end
+    a = CUDA.zeros(Float32, 32)
+    b = CUDA.zeros(Float32, 32)
+    @cuda threads=32 pingpong_kernel(a, b, 5)
+    @test Array(b) == fill(5f0, 32)
+    @test Array(a) == fill(4f0, 32)
 end
 
 
@@ -1058,6 +1228,8 @@ end
     end
     launch_sum(out, arrays) = (@cuda sum_kernel(out, arrays); nothing)
     call_sum(kernel, out, arrays) = (kernel(out, arrays); nothing)
+    launch_sum_config(config, out, arrays) = (@cuda config... sum_kernel(out, arrays); nothing)
+    config = (; threads=1, maxthreads=1)
 
     out = CuArray([0])
     base = CuArray(collect(1:64))
@@ -1071,9 +1243,11 @@ end
         @test Array(out)[] == sum(i -> Array(arrays[i])[1], 1:length(arrays))
         kernel = @cuda launch=false sum_kernel(out, arrays)
         call_sum(kernel, out, arrays)
+        launch_sum_config(config, out, arrays)
         if VERSION >= v"1.12"
             @test @allocated(launch_sum(out, arrays)) == 0
             @test @allocated(call_sum(kernel, out, arrays)) == 0
+            @test @allocated(launch_sum_config(config, out, arrays)) == 0
         end
     end
 
@@ -1126,8 +1300,218 @@ end
 end
 
 @testset "parameter space" begin
-    kernel(x) = nothing
-    @test_throws "Kernel invocation uses too much parameter memory" @cuda kernel(ntuple(_->UInt64(1), 2^13))
+    # arguments that don't fit the parameter space are passed through device memory
+    function select(out, x, idx)
+        i = threadIdx().x
+        @inbounds out[i] = x[idx[i]]
+        return
+    end
+    config = CUDACore.compiler_config(device())
+    limit = CUDACore.param_limit(config.params.sm, config.params.ptx)
+    for n in (2^10 + 2^8, 2^13 + 1)     # over 4 KiB, and over 32 KiB
+        x = ntuple(i -> Int32(i), n)
+        out = CUDA.zeros(Int32, 4)
+        idx = CuArray(Int32[1, 2, n - 1, n])
+        k = @cuda threads=4 select(out, x, idx)
+        @test (k.param_spill !== nothing) == (sizeof(x) > limit)
+        @test Array(out) == Int32[1, 2, n - 1, n]
+
+        # static indexing
+        first_last(out, x) = (out[1] = x[1]; out[2] = x[end]; return)
+        @cuda first_last(out, x)
+        @test Array(out)[1:2] == Int32[1, n]
+    end
+
+    # forcing a smaller budget passes arguments that would otherwise fit through memory
+    x = ntuple(i -> Int32(i), 1280)     # 5 KiB
+    out = CUDA.zeros(Int32, 4)
+    idx = CuArray(Int32[1, 640, 1279, 1280])
+    k = @cuda launch=false select(out, x, idx)
+    k_spilled = @cuda launch=false kernel_param_budget=4096 select(out, x, idx)
+    limit > 4096 && @test k.param_spill === nothing
+    plan = k_spilled.param_spill
+    @test plan isa CUDACore.GPUCompiler.ParamSpillPlan
+    @test only(plan.spilled).position == 3
+    @test only(plan.spilled).size == 5120
+    @test plan.param_size <= 4096
+    k_spilled(out, x, idx; threads=4)
+    @test Array(out) == Int32[1, 640, 1279, 1280]
+
+    # compiling such a kernel reports which arguments are passed through memory
+    read_last(out, x) = (out[1] = x[end]; return)
+    @test_logs (:debug, r"passes 1 of its arguments through device memory(.|\n)*argument 2 \(NTuple\{1280, Int32\}\): 5\.000 KiB") min_level=Base.CoreLogging.Debug match_mode=:any begin
+        @cuda launch=false kernel_param_budget=4096 read_last(out, x)
+    end
+
+    # several spilled arguments, around ones that aren't passed, and in the callable
+    function multiple(out, a, ::Val{N}, b) where {N}
+        i = threadIdx().x
+        @inbounds out[i] = a[i] + b[end - i + 1] + N
+        return
+    end
+    a = ntuple(i -> Int32(i), 1100)
+    b = ntuple(i -> Int32(1000i), 1100)
+    out = CUDA.zeros(Int32, 4)
+    k = @cuda threads=4 kernel_param_budget=4096 multiple(out, a, Val(7), b)
+    @test [p.position for p in k.param_spill.spilled] == [3, 5]
+    @test Array(out) == [a[i] + b[end - i + 1] + 7 for i in 1:4]
+    closure = let a = a
+        function (out, idx)
+            i = threadIdx().x
+            @inbounds out[i] = a[idx[i]]
+            return
+        end
+    end
+    idx = CuArray(Int32[4, 3, 2, 1])
+    k = @cuda threads=4 kernel_param_budget=4096 closure(out, idx)
+    @test only(k.param_spill.spilled).position == 1
+    @test Array(out) == Int32[4, 3, 2, 1]
+
+    # converting arguments to the kernel's signature
+    call = CUDA.KernelCall(select, out, ntuple(i -> Int32(i), 1100), idx)
+    kernel = CUDA.kernel_compile(call; kernel_param_budget=4096)
+    @test kernel.param_spill !== nothing
+    CUDA.kernel_launch(kernel, CUDA.rebind(call, ntuple(i -> Int16(-i), 1100), 2);
+                       threads=4)
+    @test Array(out) == Int32[-4, -3, -2, -1]
+
+    # the copy is allocated on the launch stream, without waiting for the task's
+    # (which requires the GPU to run kernels concurrently and to allocate in stream order,
+    # and compute-sanitizer not to serialize kernels)
+    stream = CuStream()
+    @cuda threads=4 kernel_param_budget=4096 stream=stream select(out, x, idx)
+    synchronize(stream)
+    if !sanitize && attribute(device(), CUDA.DEVICE_ATTRIBUTE_CONCURRENT_KERNELS) == 1 &&
+       CUDACore.stream_ordered(device())
+        gate, gpu_gate = gate_memory(open=true)
+        gate_ptr = reinterpret(Ptr{UInt32}, pointer(gpu_gate))
+        @cuda gate_kernel(gate_ptr, gate_timeout())
+        synchronize()
+        GC.@preserve gpu_gate begin
+            gate[1] = 0
+            task_stream = CuStream()
+            try
+                with_watchdog() do
+                    stream!(task_stream) do
+                        @cuda gate_kernel(gate_ptr, gate_timeout())
+                        @cuda threads=4 kernel_param_budget=4096 stream=stream select(
+                            out, x, idx)
+                        synchronize(stream)
+                    end
+                end
+            finally
+                unsafe_store!(pointer(gate), UInt32(1), :release)
+                synchronize(task_stream)
+            end
+            @test gate[2] == 0  # (didn't time out)
+        end
+    end
+
+    # streams that CUDA.jl doesn't own are rejected before allocating
+    read_first(x) = (x[1] == 0 && @cuprintln("unreachable"); return)
+    @cuda kernel_param_budget=4096 read_first(x)
+    handle = Ref{CUDACore.CUstream}()
+    CUDACore.cuStreamCreate(handle, CUDA.STREAM_NON_BLOCKING)
+    try
+        stats = copy(CUDACore.alloc_stats)
+        @test_throws ArgumentError begin
+            @cuda kernel_param_budget=4096 stream=unsafe_wrap(CuStream, handle[]) read_first(x)
+        end
+        @test (copy(CUDACore.alloc_stats) - stats).alloc_count == 0
+    finally
+        CUDACore.cuStreamDestroy_v2(handle[])
+    end
+
+    # the copy is freed when the launch fails
+    stats = copy(CUDACore.alloc_stats)
+    @test_throws "exceeds device limit" begin
+        @cuda threads=4096 kernel_param_budget=4096 select(out, x, idx)
+    end
+    diff = copy(CUDACore.alloc_stats) - stats
+    @test diff.alloc_count == diff.free_count == 1
+
+    # every launch uses its own copy, also when launches overlap
+    function delayed_select(out, x, idx)
+        # (delay reading the argument, so that the next launch is submitted before)
+        t0 = clock(UInt64)
+        while clock(UInt64) - t0 < 1_000_000 end
+        i = threadIdx().x
+        @inbounds out[i] = x[idx[i]]
+        return
+    end
+    # (separate arrays, as using one on several streams would serialize the launches)
+    outs = [CUDA.zeros(Int32, 4) for _ in 1:8]
+    idxs = [CuArray(Int32[1, 2, 1099, 1100]) for _ in 1:8]
+    streams = [CuStream() for _ in 1:4]
+    for j in 1:8
+        x = ntuple(i -> Int32(j * i), 1100)
+        # launches on the same stream, and on different ones
+        @cuda threads=4 kernel_param_budget=4096 stream=streams[cld(j, 2)] delayed_select(
+            outs[j], x, idxs[j])
+    end
+    for (j, out) in enumerate(outs)
+        @test Array(out) == j .* Int32[1, 2, 1099, 1100]
+    end
+
+    # e.g. broadcasting with a large argument (#2119)
+    lut = ntuple(i -> Float32(i), 9000)
+    idx = CuArray(Int32[1, 4500, 9000])
+    @test Array(getindex.(Ref(lut), idx)) == Float32[1, 4500, 9000]
+
+    # graphs copy the argument when they're launched
+    x = ntuple(i -> Int32(i), 1100)
+    out = CUDA.zeros(Int32, 4)
+    idx = CuArray(Int32[1, 2, 1099, 1100])
+    @cuda threads=4 kernel_param_budget=4096 select(out, x, idx)
+    out .= 0
+    graph = capture() do
+        @cuda threads=4 kernel_param_budget=4096 select(out, x, idx)
+    end
+    GC.gc(true)
+    exec = instantiate(graph)
+    @test Array(out) == zeros(Int32, 4)
+    exec()
+    @test Array(out) == Int32[1, 2, 1099, 1100]
+    out .= 0
+    exec()
+    @test Array(out) == Int32[1, 2, 1099, 1100]
+    ## updating the graph releases the old copy
+    @test update(exec, capture() do
+        @cuda threads=4 kernel_param_budget=4096 select(out, map(-, x), idx)
+    end)
+    graph = nothing
+    GC.gc(true)
+    exec()
+    @test Array(out) == Int32[-1, -2, -1099, -1100]
+
+    ## also from a task spawned while capturing on another stream
+    out .= 0
+    graph = capture(; stream=CuStream(; flags=CUDA.STREAM_NON_BLOCKING)) do
+        wait(Threads.@spawn @cuda threads=4 kernel_param_budget=4096 select(out, x, idx))
+    end
+    GC.gc(true)
+    instantiate(graph)()
+    @test Array(out) == Int32[1, 2, 1099, 1100]
+
+    # graphs captured using the driver API can't keep the copy alive
+    stream = CuStream()
+    graph = Ref{CUDACore.CUgraph}()
+    CUDACore.cuStreamBeginCapture_v2(stream, CUDA.STREAM_CAPTURE_MODE_RELAXED)
+    try
+        @test_throws CaptureError @cuda threads=4 kernel_param_budget=4096 stream=stream select(
+            out, x, idx)
+    finally
+        CUDACore.cuStreamEndCapture(stream, graph)
+        graph[] == C_NULL || CUDACore.cuGraphDestroy(graph[])
+    end
+
+    # kernels whose arguments don't fit, even when passing the large ones through memory,
+    # are rejected
+    scalars(out, args...) = (out[1] = sum(args); return)
+    @test_throws "Kernel invocation uses too much parameter memory" begin
+        @cuda kernel_param_budget=64 scalars(out, ntuple(Int32, 16)...)
+    end
+    @test_throws ArgumentError @cuda kernel_param_budget=0 dummy()
 end
 
 @testset "argument layout" begin
