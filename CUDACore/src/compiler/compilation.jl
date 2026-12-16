@@ -180,10 +180,13 @@ function expand_copies!(mod::LLVM.Module)
         for copy in copies
             dst, src, len, volatile = copy.arguments
             len isa ConstantInt && volatile == ConstantInt(LLVM.Int1Type(), 0) || continue
-            bytes = convert(Int, len)
+            LLVM.width(LLVM.value_type(len)) <= 64 || continue
+            unsigned_bytes = convert(UInt64, len)
+            0 < unsigned_bytes <= MAX_EXPANDED_COPY || continue
+            bytes = Int(unsigned_bytes)
             align = min(argument_alignment(copy, 1), argument_alignment(copy, 2), 8)
             # bytes are what the back-end copies by itself
-            0 < bytes <= MAX_EXPANDED_COPY && align > 1 || continue
+            align > 1 || continue
             position!(builder, LLVM.before(copy))
             offset = 0
             while offset < bytes

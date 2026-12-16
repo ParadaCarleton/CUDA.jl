@@ -230,12 +230,12 @@ end
 
 @testset "struct copies take whole words" begin
     # a `memcpy` of more than 64 bytes became a loop over single bytes
-    copied(bytes, align) = """
+    copied(bytes, align; length_width=64) = """
         define void @copied(ptr %dst, ptr %src) {
-            call void @llvm.memcpy.p0.p0.i64(ptr align $align %dst, ptr align $align %src, i64 $bytes, i1 false)
+            call void @llvm.memcpy.p0.p0.i$length_width(ptr align $align %dst, ptr align $align %src, i$length_width $bytes, i1 false)
             ret void
         }
-        declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)"""
+        declare void @llvm.memcpy.p0.p0.i$length_width(ptr, ptr, i$length_width, i1)"""
     stores(ir) = [parse(Int, m[1]) for m in eachmatch(r"store i(\d+) ", ir)]
     expanded(ir) = LLVM.Context() do _
         mod = parse(LLVM.Module, ir)
@@ -257,6 +257,8 @@ end
         @test !changed
         @test occursin("call void @llvm.memcpy", ir)
     end
+    @test expanded(copied(252, 8; length_width=8)).changed
+    @test !expanded(copied(big(1) << 64, 8; length_width=128)).changed
     @test !expanded("define void @nothing_to_do() { ret void }").changed
 
     # every byte arrives in place, in structs of odd sizes too
