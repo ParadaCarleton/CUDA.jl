@@ -19,10 +19,10 @@ const default_ptxas_flags = let str = Preferences.@load_preference("ptxas_flags"
     Tuple(Base.shell_split(str))::Tuple{Vararg{String}}
 end
 
-# `ptxas` embeds the `.file` and `.loc` lines of its input in the cubin as a line table, so a source edit that
-# only shifts lines or moves the package folder (a new pin) changes the PTX text and misses the ptxas cache.
-# With this preference, the cache key leaves out those lines: a hit then returns a cubin whose line table
-# names the lines of the first build. Off by default, so profilers and debuggers read correct lines.
+# Source edits and package moves can change the PTX line table.
+# Enable this preference to reuse a cubin across those changes.
+# A hit can report file names and line numbers from an earlier build.
+# Keep the default off for accurate source locations.
 const ptxas_cache_ignores_lines = let flag = Preferences.@load_preference("ptxas_cache_ignores_lines", false)
     flag isa Bool ||
         error("invalid ptxas_cache_ignores_lines preference $(repr(flag)): expected true or false")
