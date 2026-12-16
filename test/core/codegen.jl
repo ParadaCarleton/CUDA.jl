@@ -266,6 +266,16 @@ end
     @test !expanded("define void @nothing_to_do() { ret void }").changed
     @test !expanded(replace(copied(256, 8), "align 8 %src" => "%src")).changed
 
+    volatile_copy = expanded(replace(copied(256, 8), "i1 false" => "i1 true"))
+    @test !volatile_copy.changed
+    @test occursin("i64 256, i1 true", volatile_copy.ir)
+
+    dynamic_copy = expanded(replace(copied(256, 8),
+                                    "ptr %dst, ptr %src)" => "ptr %dst, ptr %src, i64 %bytes)",
+                                    "i64 256, i1 false" => "i64 %bytes, i1 false"))
+    @test !dynamic_copy.changed
+    @test occursin("i64 %bytes, i1 false", dynamic_copy.ir)
+
     nvvm_copy = expanded(copied(256, 8); backend=:nvvm)
     @test !nvvm_copy.changed
     @test chunks(nvvm_copy.ir) == [256]
