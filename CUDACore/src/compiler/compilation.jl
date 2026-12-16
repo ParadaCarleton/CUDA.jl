@@ -154,12 +154,9 @@ function rewrite_ptx_header(asm, ptx::VersionNumber, sm::SMVersion)
         r"\.target sm_\d+\w*" => ".target $(cpu_name(sm))")
 end
 
-# the longest `memcpy`, in bytes, that NVPTX expands to loads and stores as wide as its alignment
-# allows. it expands a longer one to a loop over single bytes, which `ptxas` may unroll
-const NVPTX_WORD_COPY = 64
-# the longest `memcpy` to split, in bytes: a longer one is cheaper as the back-end's loop,
+# the longest `memcpy` to write out, in bytes: a longer one is cheaper as the back-end's loop,
 # which takes no code per byte
-const MAX_SPLIT_COPY = 4096
+const MAX_EXPANDED_COPY = 4096
 
 """
     argument_alignment(call, index)
@@ -172,14 +169,15 @@ function argument_alignment(call::LLVM.CallBase, index::Integer)::Int
 end
 
 """
-    split_copies!(mod, backend)
+    expand_copies!(mod, backend)
 
-Split aligned, nonvolatile NVPTX copies of 65 to 4096 bytes into chunks of at most 64 bytes.
-NVPTX copies such a chunk by whole words, and a longer one by single bytes.
-The chunks stay `memcpy`s: an integer load would spread a poison byte to the whole word.
+Write aligned, nonvolatile NVPTX copies of at most 4096 bytes out as loads and stores of up to 8 bytes.
+NVPTX then sees through a chain of struct copies and removes it.
+It keeps a `memcpy` on the stack, and copies one of more than 64 bytes by single bytes.
+Each word is a vector of bytes: an integer load would spread a poison byte to the whole word.
 Return whether `mod` changed.
 """
-function split_copies!(mod::LLVM.Module, backend::Symbol)
+function expand_copies!(mod::LLVM.Module, backend::Symbol)
     backend === :nvptx || return false
     memcpy = LLVM.Intrinsic("llvm.memcpy")
     copies = LLVM.CallInst[call for intrinsic in mod.functions
@@ -194,20 +192,21 @@ function split_copies!(mod::LLVM.Module, backend::Symbol)
             len isa ConstantInt && volatile == ConstantInt(LLVM.Int1Type(), 0) || continue
             LLVM.width(LLVM.value_type(len)) <= 64 || continue
             unsigned_bytes = convert(UInt64, len)
-            NVPTX_WORD_COPY < unsigned_bytes <= MAX_SPLIT_COPY || continue
+            0 < unsigned_bytes <= MAX_EXPANDED_COPY || continue
             bytes = Int(unsigned_bytes)
-            dst_align = argument_alignment(copy, 1)
-            src_align = argument_alignment(copy, 2)
-            min(dst_align, src_align) > 1 || continue
+            align = min(argument_alignment(copy, 1), argument_alignment(copy, 2), 8)
+            align > 1 || continue
             position!(builder, LLVM.before(copy))
-            len_type = LLVM.value_type(len)
-            for offset in 0:NVPTX_WORD_COPY:bytes-1
-                chunk = min(NVPTX_WORD_COPY, bytes - offset)
+            offset = 0
+            while offset < bytes
+                width = min(align, prevpow(2, bytes - offset))
+                typ = LLVM.VectorType(LLVM.Int8Type(), width)
                 index = ConstantInt(offset)
                 from = inbounds_gep!(builder, LLVM.Int8Type(), src, [index])
                 to = inbounds_gep!(builder, LLVM.Int8Type(), dst, [index])
-                LLVM.memcpy!(builder, to, gcd(dst_align, offset),
-                             from, gcd(src_align, offset), ConstantInt(len_type, chunk))
+                word = load!(builder, typ, from; align=width)
+                store!(builder, word, to; align=width)
+                offset += width
             end
             erase!(copy)
             changed = true
@@ -218,7 +217,7 @@ end
 
 function GPUCompiler.mcgen(@nospecialize(job::AnyCUDAJob), mod::LLVM.Module, format)
     if format == LLVM.CodeGenFileType.Assembly
-        split_copies!(mod, job.config.target.backend)
+        expand_copies!(mod, job.config.target.backend)
     end
     asm = invoke(GPUCompiler.mcgen,
                  Tuple{CompilerJob{PTXCompilerTarget}, LLVM.Module, typeof(format)},

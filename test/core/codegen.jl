@@ -230,42 +230,45 @@ end
 
 @testset "struct copies take whole words" begin
     (; LLVM, GPUCompiler) = CUDACore
-    # a `memcpy` of more than 64 bytes became a loop over single bytes
     copied(bytes::Integer, align::Integer; length_width::Integer=64)::String = """
         define void @copied(ptr %dst, ptr %src) {
             call void @llvm.memcpy.p0.p0.i$length_width(ptr align $align %dst, ptr align $align %src, i$length_width $bytes, i1 false)
             ret void
         }
         declare void @llvm.memcpy.p0.p0.i$length_width(ptr, ptr, i$length_width, i1)"""
-    chunks(ir::AbstractString)::Vector{Int} = [parse(Int, m[1]) for m in
-        eachmatch(r"call void @llvm\.memcpy\.[^\(]+\([^,]+, [^,]+, i\d+ (\d+), i1 false\)", ir)]
-    expanded(ir::AbstractString; backend::Symbol=:nvptx) = LLVM.Context(; opaque_pointers=true) do _
-        mod = parse(LLVM.Module, ir)
-        changed = CUDACore.split_copies!(mod, backend)
-        LLVM.verify(mod)
-        (; changed, ir=string(mod))
-    end
-    for case in ((; bytes=256, alignment=8, expected=fill(64, 4)),
-                 (; bytes=256, alignment=16, expected=fill(64, 4)),
-                 (; bytes=65, alignment=8, expected=[64, 1]),
-                 (; bytes=252, alignment=4, expected=[fill(64, 3); 60]))
+    copies(ir::AbstractString)::Int = count("call void @llvm.memcpy", ir)
+    words(ir::AbstractString)::Vector{Int} =
+        [parse(Int, m[1]) for m in eachmatch(r"store <(\d+) x i8>", ir)]
+    expanded(ir::AbstractString; backend::Symbol=:nvptx, passes::AbstractString="") =
+        LLVM.Context(; opaque_pointers=true) do _
+            mod = parse(LLVM.Module, ir)
+            changed = CUDACore.expand_copies!(mod, backend)
+            LLVM.verify(mod)
+            isempty(passes) || LLVM.run!(passes, mod)
+            (; changed, ir=string(mod))
+        end
+    for case in ((; bytes=256, alignment=8, expected=fill(8, 32)),
+                 (; bytes=256, alignment=16, expected=fill(8, 32)),
+                 (; bytes=252, alignment=8, expected=[fill(8, 31); 4]),
+                 (; bytes=252, alignment=4, expected=fill(4, 63)),
+                 (; bytes=7, alignment=8, expected=[4, 2, 1]))
         (; changed, ir) = expanded(copied(case.bytes, case.alignment))
         @test changed
-        @test chunks(ir) == case.expected
+        @test copies(ir) == 0
+        @test words(ir) == case.expected
     end
-    # Preserve copies the back-end serves by words, unaligned copies, and ones too long to write out.
-    for case in ((; bytes=7, alignment=8),
-                 (; bytes=64, alignment=8),
-                 (; bytes=256, alignment=1),
-                 (; bytes=CUDACore.MAX_SPLIT_COPY + 8, alignment=8))
+    # Preserve unaligned copies, and copies too long to write out.
+    for case in ((; bytes=256, alignment=1),
+                 (; bytes=CUDACore.MAX_EXPANDED_COPY + 8, alignment=8))
         (; changed, ir) = expanded(copied(case.bytes, case.alignment))
         @test !changed
-        @test chunks(ir) == [case.bytes]
+        @test copies(ir) == 1
     end
-    @test expanded(copied(252, 8; length_width=8)).changed
+    @test words(expanded(copied(252, 8; length_width=8)).ir) == [fill(8, 31); 4]
     @test !expanded(copied(big(1) << 64, 8; length_width=128)).changed
     @test !expanded("define void @nothing_to_do() { ret void }").changed
     @test !expanded(replace(copied(256, 8), "align 8 %src" => "%src")).changed
+    @test !expanded(copied(256, 8); backend=:nvvm).changed
 
     volatile_copy = expanded(replace(copied(256, 8), "i1 false" => "i1 true"))
     @test !volatile_copy.changed
@@ -277,41 +280,57 @@ end
     @test !dynamic_copy.changed
     @test occursin("i64 %bytes, i1 false", dynamic_copy.ir)
 
-    nvvm_copy = expanded(copied(256, 8); backend=:nvvm)
-    @test !nvvm_copy.changed
-    @test chunks(nvvm_copy.ir) == [256]
-
     multiple = replace(copied(256, 8), "    ret void" => """
         call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 128, i1 false)
         ret void""")
-    @test chunks(expanded(multiple).ir) == fill(64, 6)
+    @test words(expanded(multiple).ir) == fill(8, 48)
 
-    padded = replace(copied(256, 8), "    call void" => """
-        store i8 42, ptr %src
-        %padding = getelementptr i8, ptr %src, i64 1
-        store i8 poison, ptr %padding
-        call void""")
-    (; changed, ir) = expanded(padded)
-    @test changed
-    @test chunks(ir) == fill(64, 4)
-    @test !occursin(r"\bload i\d+", ir)
+    # a field keeps its number beside poison padding
+    padded = """
+        define i8 @padded() {
+            %src = alloca [256 x i8], align 8
+            %dst = alloca [256 x i8], align 8
+            store i8 42, ptr %src
+            %padding = getelementptr i8, ptr %src, i64 1
+            store i8 poison, ptr %padding
+            call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 256, i1 false)
+            %field = load i8, ptr %dst
+            ret i8 %field
+        }
+        declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)"""
+    @test occursin("ret i8 42", expanded(padded; passes="default<O2>").ir)
 
     config = CUDACore.compiler_config(device(); codegen=:nvptx)
     source = GPUCompiler.methodinstance(typeof(identity), Tuple{Nothing})
     job = GPUCompiler.CompilerJob(source, config)
-    ptx = LLVM.Context(; opaque_pointers=true) do _
-        kernel_ir = replace(copied(256, 8), "define void" => "define ptx_kernel void")
-        mod = parse(LLVM.Module, kernel_ir)
-        try
-            assembly, _ = GPUCompiler.emit_asm(job, mod, LLVM.CodeGenFileType.Assembly)
-            @test chunks(string(mod)) == fill(64, 4)
-            return assembly
-        finally
-            LLVM.dispose(mod)
+    function ptx(ir::AbstractString)::String
+        return LLVM.Context(; opaque_pointers=true) do _
+            LLVM.@dispose mod=parse(LLVM.Module, ir) begin
+                first(GPUCompiler.emit_asm(job, mod, LLVM.CodeGenFileType.Assembly))
+            end
         end
     end
-    @test occursin(r"\bst(?:\.\w+)*(?:\.[bus]64|\.v[24]\.[bus]32)\s", ptx)
-    @test !occursin(r"\bst(?:\.\w+)*\.[bus]8\s", ptx)
+    narrow_store = r"\bst(?:\.\w+)*\.[bus](?:8|16)\s"
+    wide_store = r"\bst(?:\.\w+)*(?:\.[bus]64|\.v[24]\.[bus]32)\s"
+    assembly = ptx(replace(copied(256, 8), "define void" => "define ptx_kernel void"))
+    @test occursin(wide_store, assembly)
+    @test !occursin(narrow_store, assembly)
+
+    # a struct copied twice on the stack, with one field changed, needs no stack
+    chained = ptx("""
+        define ptx_kernel void @chained(ptr %dst, ptr %src, i64 %field) {
+            %first = alloca [256 x i8], align 8
+            %second = alloca [256 x i8], align 8
+            call void @llvm.memcpy.p0.p0.i64(ptr align 8 %first, ptr align 8 %src, i64 256, i1 false)
+            %slot = getelementptr inbounds i8, ptr %first, i64 16
+            store i64 %field, ptr %slot, align 8
+            call void @llvm.memcpy.p0.p0.i64(ptr align 8 %second, ptr align 8 %first, i64 256, i1 false)
+            call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %second, i64 256, i1 false)
+            ret void
+        }
+        declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)""")
+    @test occursin(wide_store, chained)
+    @test !occursin(".local", chained)
 
     # every byte arrives in place, in structs of odd sizes too
     @noinline function pick(table::Ref{NTuple{N,T}}, i::Integer) where {N,T}
