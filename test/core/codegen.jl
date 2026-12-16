@@ -264,6 +264,7 @@ end
     @test expanded(copied(252, 8; length_width=8)).changed
     @test !expanded(copied(big(1) << 64, 8; length_width=128)).changed
     @test !expanded("define void @nothing_to_do() { ret void }").changed
+    @test !expanded(replace(copied(256, 8), "align 8 %src" => "%src")).changed
 
     nvvm_copy = expanded(copied(256, 8); backend=:nvvm)
     @test !nvvm_copy.changed

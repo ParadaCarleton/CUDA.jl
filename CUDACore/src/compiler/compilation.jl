@@ -160,7 +160,11 @@ const MAX_EXPANDED_COPY = 4096
 const INLINE_COPY_BYTES = 32
 const MIN_SPLIT_COPY_BYTES = 64
 
-# the bytes that a pointer argument of `call` is known to be aligned to
+"""
+    argument_alignment(call, index)
+
+Return the pointer argument's guaranteed alignment in bytes. Use one byte if the attribute is absent.
+"""
 function argument_alignment(call::LLVM.CallBase, index::Integer)::Int
     attr = get(call.argument_attributes[index], :align, nothing)
     return attr === nothing ? 1 : Int(LLVM.value(attr))
