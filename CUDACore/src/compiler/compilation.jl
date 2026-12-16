@@ -19,6 +19,28 @@ const default_ptxas_flags = let str = Preferences.@load_preference("ptxas_flags"
     Tuple(Base.shell_split(str))::Tuple{Vararg{String}}
 end
 
+# `ptxas` embeds the `.file` and `.loc` lines of its input in the cubin as a line table, so a source edit that
+# only shifts lines or moves the package folder (a new pin) changes the PTX text and misses the ptxas cache.
+# With this preference, the cache key leaves out those lines: a hit then returns a cubin whose line table
+# names the lines of the first build. Off by default, so profilers and debuggers read correct lines.
+const ptxas_cache_ignores_lines = let flag = Preferences.@load_preference("ptxas_cache_ignores_lines", false)
+    flag isa Bool ||
+        error("invalid ptxas_cache_ignores_lines preference $(repr(flag)): expected true or false")
+    flag
+end
+
+"""
+    ptxas_cache_text(asm, ptxas_opts; ignores_lines=ptxas_cache_ignores_lines)
+
+Return the PTX text that stands for `asm` in the ptxas cache key.
+Drop the `.file` and `.loc` lines when `ignores_lines` holds and `ptxas_opts` does not ask for `--device-debug`.
+"""
+function ptxas_cache_text(asm::AbstractString, ptxas_opts::AbstractVector{<:AbstractString};
+                          ignores_lines::Bool=ptxas_cache_ignores_lines)::String
+    (ignores_lines && "--device-debug" ∉ ptxas_opts) || return String(asm)
+    return replace(asm, r"^[ \t]*\.(?:file|loc)\b[^\n]*\n"m => "")
+end
+
 Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     sm::SMVersion
     ptx::VersionNumber
@@ -659,7 +681,7 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
     append!(ptxas_opts, job.config.params.ptxas_flags)
     ptxas = CUDA_Compiler.ptxas()::Cmd
     # a toolkit upgraded in place keeps its path, so the key also holds the file time
-    key = [ptxas.exec; string(mtime(first(ptxas.exec))); ptxas_opts; asm]
+    key = [ptxas.exec; string(mtime(first(ptxas.exec))); ptxas_opts; ptxas_cache_text(asm, ptxas_opts)]
     cache = Base.@lock ptxas_cache_lock @get_scratch!("ptxas")
     cached_ptxas(cache, key, ptxas_output) do
         local proc, log, reason, msg  # the linker step below has its own

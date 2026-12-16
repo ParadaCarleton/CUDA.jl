@@ -50,3 +50,29 @@ Logging.handle_message(logger::InterfereOnRead, args...; kwargs...) = logger.int
         end
     end
 end
+
+@testset "ptxas cache text" begin
+    ptx = """
+        .version 8.0
+        .file 1 "/home/user/.julia/packages/CUDACore/AAAA/src/a.jl"
+        .visible .entry k()
+        {
+            .loc 1 10 5
+            ret;
+        }
+        """
+    shifted = replace(ptx, "AAAA" => "BBBB", ".loc 1 10 5" => ".loc 1 20 9")
+    text(asm, opts=String[]; kwargs...) = CUDACore.ptxas_cache_text(asm, opts; kwargs...)
+    # off: the full text is the key
+    @test text(ptx; ignores_lines=false) == ptx
+    @test text(ptx; ignores_lines=false) != text(shifted; ignores_lines=false)
+    # on: moved lines and a new package folder give one key, and every other line stays
+    @test text(ptx; ignores_lines=true) == text(shifted; ignores_lines=true)
+    @test text(ptx; ignores_lines=true) == ".version 8.0\n.visible .entry k()\n{\n    ret;\n}\n"
+    # a change to an instruction is still a new key
+    @test text(replace(ptx, "ret;" => "exit;"); ignores_lines=true) != text(ptx; ignores_lines=true)
+    # full device debug info keeps the lines
+    @test text(ptx, ["--device-debug"]; ignores_lines=true) == ptx
+    # the preference is off by default
+    @test CUDACore.ptxas_cache_ignores_lines === false
+end
