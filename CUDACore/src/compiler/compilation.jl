@@ -174,10 +174,10 @@ end
 """
     split_copies!(mod, backend)
 
-Split every aligned `memcpy` of a constant size that NVPTX would expand to a loop over bytes
-into ones it copies by whole words (`NVPTX_WORD_COPY`). Return whether `mod` changed.
-The chunks stay `memcpy`s: an integer load would spread one poison byte, such as padding, to
-the whole word.
+Split aligned, nonvolatile NVPTX copies of 65 to 4096 bytes into chunks of at most 64 bytes.
+NVPTX copies such a chunk by whole words, and a longer one by single bytes.
+The chunks stay `memcpy`s: an integer load would spread a poison byte to the whole word.
+Return whether `mod` changed.
 """
 function split_copies!(mod::LLVM.Module, backend::Symbol)
     backend === :nvptx || return false
