@@ -154,11 +154,12 @@ function rewrite_ptx_header(asm, ptx::VersionNumber, sm::SMVersion)
         r"\.target sm_\d+\w*" => ".target $(cpu_name(sm))")
 end
 
-# the largest copy to expand, in bytes: a longer one is cheaper as the back-end's loop, which
-# takes no code per byte
-const MAX_EXPANDED_COPY = 4096
-const INLINE_COPY_BYTES = 32
-const MIN_SPLIT_COPY_BYTES = 64
+# the longest `memcpy`, in bytes, that NVPTX expands to loads and stores as wide as its alignment
+# allows. it expands a longer one to a loop over single bytes, which `ptxas` may unroll
+const NVPTX_WORD_COPY = 64
+# the longest `memcpy` to split, in bytes: a longer one is cheaper as the back-end's loop,
+# which takes no code per byte
+const MAX_SPLIT_COPY = 4096
 
 """
     argument_alignment(call, index)
@@ -173,8 +174,10 @@ end
 """
     split_copies!(mod, backend)
 
-Split aligned, constant-size copies into chunks below NVPTX's loop threshold.
-Preserve raw memory semantics through `llvm.memcpy`.
+Split every aligned `memcpy` of a constant size that NVPTX would expand to a loop over bytes
+into ones it copies by whole words (`NVPTX_WORD_COPY`). Return whether `mod` changed.
+The chunks stay `memcpy`s: an integer load would spread one poison byte, such as padding, to
+the whole word.
 """
 function split_copies!(mod::LLVM.Module, backend::Symbol)
     backend === :nvptx || return false
@@ -191,15 +194,15 @@ function split_copies!(mod::LLVM.Module, backend::Symbol)
             len isa ConstantInt && volatile == ConstantInt(LLVM.Int1Type(), 0) || continue
             LLVM.width(LLVM.value_type(len)) <= 64 || continue
             unsigned_bytes = convert(UInt64, len)
-            MIN_SPLIT_COPY_BYTES <= unsigned_bytes <= MAX_EXPANDED_COPY || continue
+            NVPTX_WORD_COPY < unsigned_bytes <= MAX_SPLIT_COPY || continue
             bytes = Int(unsigned_bytes)
             dst_align = argument_alignment(copy, 1)
             src_align = argument_alignment(copy, 2)
             min(dst_align, src_align) > 1 || continue
             position!(builder, LLVM.before(copy))
             len_type = LLVM.value_type(len)
-            for offset in 0:INLINE_COPY_BYTES:bytes-1
-                chunk = min(INLINE_COPY_BYTES, bytes - offset)
+            for offset in 0:NVPTX_WORD_COPY:bytes-1
+                chunk = min(NVPTX_WORD_COPY, bytes - offset)
                 index = ConstantInt(offset)
                 from = inbounds_gep!(builder, LLVM.Int8Type(), src, [index])
                 to = inbounds_gep!(builder, LLVM.Int8Type(), dst, [index])

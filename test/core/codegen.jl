@@ -245,18 +245,19 @@ end
         LLVM.verify(mod)
         (; changed, ir=string(mod))
     end
-    for case in ((; bytes=256, alignment=8, expected=fill(32, 8)),
-                 (; bytes=256, alignment=16, expected=fill(32, 8)),
-                 (; bytes=252, alignment=8, expected=[fill(32, 7); 28]),
-                 (; bytes=252, alignment=4, expected=[fill(32, 7); 28]))
+    for case in ((; bytes=256, alignment=8, expected=fill(64, 4)),
+                 (; bytes=256, alignment=16, expected=fill(64, 4)),
+                 (; bytes=65, alignment=8, expected=[64, 1]),
+                 (; bytes=252, alignment=4, expected=[fill(64, 3); 60]))
         (; changed, ir) = expanded(copied(case.bytes, case.alignment))
         @test changed
         @test chunks(ir) == case.expected
     end
-    # Preserve short copies, unaligned copies, and copies above the expansion limit.
+    # Preserve copies the back-end serves by words, unaligned copies, and ones too long to write out.
     for case in ((; bytes=7, alignment=8),
+                 (; bytes=64, alignment=8),
                  (; bytes=256, alignment=1),
-                 (; bytes=CUDACore.MAX_EXPANDED_COPY + 8, alignment=8))
+                 (; bytes=CUDACore.MAX_SPLIT_COPY + 8, alignment=8))
         (; changed, ir) = expanded(copied(case.bytes, case.alignment))
         @test !changed
         @test chunks(ir) == [case.bytes]
@@ -283,7 +284,7 @@ end
     multiple = replace(copied(256, 8), "    ret void" => """
         call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 128, i1 false)
         ret void""")
-    @test chunks(expanded(multiple).ir) == fill(32, 12)
+    @test chunks(expanded(multiple).ir) == fill(64, 6)
 
     padded = replace(copied(256, 8), "    call void" => """
         store i8 42, ptr %src
@@ -292,7 +293,7 @@ end
         call void""")
     (; changed, ir) = expanded(padded)
     @test changed
-    @test chunks(ir) == fill(32, 8)
+    @test chunks(ir) == fill(64, 4)
     @test !occursin(r"\bload i\d+", ir)
 
     config = CUDACore.compiler_config(device(); codegen=:nvptx)
@@ -303,13 +304,14 @@ end
         mod = parse(LLVM.Module, kernel_ir)
         try
             assembly, _ = GPUCompiler.emit_asm(job, mod, LLVM.CodeGenFileType.Assembly)
-            @test chunks(string(mod)) == fill(32, 8)
+            @test chunks(string(mod)) == fill(64, 4)
             return assembly
         finally
             LLVM.dispose(mod)
         end
     end
     @test occursin(r"\bst(?:\.\w+)*(?:\.[bus]64|\.v[24]\.[bus]32)\s", ptx)
+    @test !occursin(r"\bst(?:\.\w+)*\.[bus]8\s", ptx)
 
     # every byte arrives in place, in structs of odd sizes too
     @noinline function pick(table::Ref{NTuple{N,T}}, i::Integer) where {N,T}
