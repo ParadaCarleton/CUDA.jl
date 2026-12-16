@@ -229,7 +229,7 @@ end
 end
 
 @testset "struct copies take whole words" begin
-    (; LLVM) = CUDACore
+    (; LLVM, GPUCompiler) = CUDACore
     # a `memcpy` of more than 64 bytes became a loop over single bytes
     copied(bytes, align; length_width=64) = """
         define void @copied(ptr %dst, ptr %src) {
@@ -280,6 +280,22 @@ end
     @test changed
     @test chunks(ir) == fill(32, 8)
     @test !occursin(r"\bload i\d+", ir)
+
+    config = CUDACore.compiler_config(device(); codegen=:nvptx)
+    source = GPUCompiler.methodinstance(typeof(identity), Tuple{Nothing})
+    job = GPUCompiler.CompilerJob(source, config)
+    ptx = LLVM.Context(; opaque_pointers=true) do _
+        kernel_ir = replace(copied(256, 8), "define void" => "define ptx_kernel void")
+        mod = parse(LLVM.Module, kernel_ir)
+        try
+            assembly, _ = GPUCompiler.emit_asm(job, mod, LLVM.CodeGenFileType.Assembly)
+            @test chunks(string(mod)) == fill(32, 8)
+            return assembly
+        finally
+            LLVM.dispose(mod)
+        end
+    end
+    @test occursin(r"\bst(?:\.\w+)*(?:\.[bus]64|\.v[24]\.[bus]32)\s", ptx)
 
     # every byte arrives in place, in structs of odd sizes too
     @noinline function pick(table::Ref{NTuple{N,T}}, i) where {N,T}
