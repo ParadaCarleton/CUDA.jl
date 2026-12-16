@@ -33,7 +33,8 @@ end
     ptxas_cache_text(asm, ptxas_opts; ignores_lines=ptxas_cache_ignores_lines)
 
 Return the PTX text that stands for `asm` in the ptxas cache key.
-Drop the `.file` and `.loc` lines when `ignores_lines` holds.
+Drop the `.file` and `.loc` lines and the `.debug_*` sections when `ignores_lines` holds.
+The sections hold line numbers and file names as bytes, and no instructions.
 Keep the full text for device debugging or an options file that can enable it.
 """
 function ptxas_cache_text(asm::AbstractString, ptxas_opts::AbstractVector{<:AbstractString};
@@ -53,7 +54,14 @@ function ptxas_cache_text(asm::AbstractString, ptxas_opts::AbstractVector{<:Abst
                     [ \t]*,[ \t]*inlined_at[ \t]+[0-9]+[ \t]+[0-9]+[ \t]+[0-9]+)?
         )[ \t]*(?://[^\r\n]*)?\r?(?:\n|\z)
         """mx
-    return replace(asm, directives => "")
+    # A section body holds data directives and labels. Any other line keeps the section in the key.
+    sections = r"""
+        ^[ \t]*\.section[ \t]+\.debug_\w+[ \t]*(?:\r?\n[ \t]*)?\{[ \t]*\r?\n
+        (?:[ \t]*(?:\.b(?:8|16|32|64)[ \t]+[^{};/\r\n]+|[a-zA-Z_$.][a-zA-Z0-9_$.]*:)?
+            [ \t]*(?://[^\r\n]*)?\r?\n)*+
+        [ \t]*\}[ \t]*\r?(?:\n|\z)
+        """mx
+    return replace(asm, directives => "", sections => "")
 end
 
 """

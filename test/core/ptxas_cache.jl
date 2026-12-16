@@ -82,6 +82,47 @@ end
           text(replace(shared_line, "ret;" => "exit;"); ignores_lines=true)
     inlined = replace(ptx, ".loc 1 10 5" => ".loc 1 10 5, function_name .debug_str+16, inlined_at 1 20 9")
     @test text(inlined; ignores_lines=true) == text(ptx; ignores_lines=true)
+    # The debug sections repeat the line numbers and file names as bytes.
+    section(line::Integer)::String = """
+        \t.section\t.debug_info
+        \t{
+        .b32 .debug_abbrev                      // Offset Into Abbrev. Section
+        \$L__info_string0:
+        .b8 $line                                  // DW_AT_call_line
+        .b8 125                                 // string offset=0 ; foo{Int64}
+        \t}
+        """
+    @test text(ptx * section(2); ignores_lines=true) == text(ptx; ignores_lines=true)
+    @test text(ptx * section(2); ignores_lines=true) == text(shifted * section(42); ignores_lines=true)
+    @test text(section(2) * ptx * section(2); ignores_lines=true) == text(ptx; ignores_lines=true)
+    names = """
+        .section .debug_str {
+        info_string0:
+            .b8 102 // f
+
+            .b8 111, 111, 0
+        }
+        """
+    @test text(ptx * names; ignores_lines=true) == text(ptx; ignores_lines=true)
+    @test text(ptx * names; ignores_lines=true) ==
+          text(ptx * replace(names, "102 // f" => "103 // g"); ignores_lines=true)
+    @test text(ptx * section(2); ignores_lines=false) != text(ptx * section(42); ignores_lines=false)
+    @test text(ptx * section(2), ["-g"]; ignores_lines=true) != text(ptx * section(42), ["-g"]; ignores_lines=true)
+    # a section with any other line stays in the key
+    odd_section(line::Integer)::String = replace(section(line), "\$L__info" => "ret; \$L__info")
+    @test text(ptx * odd_section(2); ignores_lines=true) != text(ptx * odd_section(42); ignores_lines=true)
+    section_boundary = """
+        .section .debug_str
+        {
+            .b8 65, 0 }
+        .visible .global .u32 counter = 7;
+        .section .debug_abbrev {
+            .b8 0
+        }
+        """
+    changed_global = replace(section_boundary, "counter = 7" => "counter = 8")
+    @test text(ptx * section_boundary; ignores_lines=true) !=
+          text(ptx * changed_global; ignores_lines=true)
     # Full device debug info keeps the lines, including flags from an options file.
     for opts in (["--device-debug"], ["-g"], ["--options-file", "debug.flags"],
                  ["-optf=debug.flags"])
