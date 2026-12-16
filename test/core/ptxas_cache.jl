@@ -99,6 +99,18 @@ end
     # a section with any other line stays in the key
     odd_section(line::Integer)::String = replace(section(line), "\$L__info" => "ret; \$L__info")
     @test text(ptx * odd_section(2); ignores_lines=true) != text(ptx * odd_section(42); ignores_lines=true)
+    section_boundary = """
+        .section .debug_str
+        {
+            .b8 65, 0 }
+        .visible .global .u32 counter = 7;
+        .section .debug_abbrev {
+            .b8 0
+        }
+        """
+    changed_global = replace(section_boundary, "counter = 7" => "counter = 8")
+    @test text(ptx * section_boundary; ignores_lines=true) !=
+          text(ptx * changed_global; ignores_lines=true)
     # Full device debug info keeps the lines, including flags from an options file.
     for opts in (["--device-debug"], ["-g"], ["--options-file", "debug.flags"],
                  ["-optf=debug.flags"])

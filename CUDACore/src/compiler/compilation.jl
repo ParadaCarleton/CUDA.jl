@@ -58,7 +58,8 @@ function ptxas_cache_text(asm::AbstractString, ptxas_opts::AbstractVector{<:Abst
     sections = r"""
         ^[ \t]*\.section[ \t]+\.debug_\w+[ \t]*\r?\n
         [ \t]*\{[ \t]*\r?\n
-        (?:[ \t]*[.$][^\r\n]*\r?\n)*+
+        (?:[ \t]*(?:\.b(?:8|16|32|64)[ \t]+[^{};/\r\n]+|[.$][a-zA-Z0-9_$.]+:)
+            [ \t]*(?://[^\r\n]*)?\r?\n)*+
         [ \t]*\}[ \t]*\r?(?:\n|\z)
         """mx
     return replace(replace(asm, directives => ""), sections => "")
