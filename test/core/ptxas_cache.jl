@@ -62,7 +62,10 @@ end
         }
         """
     shifted = replace(ptx, "AAAA" => "BBBB", ".loc 1 10 5" => ".loc 1 20 9")
-    text(asm, opts=String[]; kwargs...) = CUDACore.ptxas_cache_text(asm, opts; kwargs...)
+    function text(asm::AbstractString, opts::AbstractVector{<:AbstractString}=String[];
+                  ignores_lines::Bool=CUDACore.ptxas_cache_ignores_lines)::String
+        return CUDACore.ptxas_cache_text(asm, opts; ignores_lines)
+    end
     # off: the full text is the key
     @test text(ptx; ignores_lines=false) == ptx
     @test text(ptx; ignores_lines=false) != text(shifted; ignores_lines=false)
