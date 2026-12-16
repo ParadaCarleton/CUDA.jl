@@ -157,6 +157,8 @@ end
 # the largest copy to expand, in bytes: a longer one is cheaper as the back-end's loop, which
 # takes no code per byte
 const MAX_EXPANDED_COPY = 4096
+const INLINE_COPY_BYTES = 32
+const MIN_SPLIT_COPY_BYTES = 64
 
 # the bytes that a pointer argument of `call` is known to be aligned to
 function argument_alignment(call::LLVM.CallInst, i::Integer)
@@ -164,11 +166,13 @@ function argument_alignment(call::LLVM.CallInst, i::Integer)
     return attr === nothing ? 1 : Int(LLVM.value(attr))
 end
 
-# Copy structs a word at a time: replace every `memcpy` of a constant size by loads and stores
-# of the widest integers that its alignment allows, up to 8 bytes. NVPTX expands a `memcpy` of
-# more than 64 bytes to a loop over single bytes, whatever its alignment, and `ptxas` then
-# unrolls that loop: copying a 256-byte struct on the stack takes 512 memory instructions.
-function expand_copies!(mod::LLVM.Module)
+"""
+    split_copies!(mod)
+
+Split aligned, constant-size copies into chunks below NVPTX's loop threshold.
+Preserve raw memory semantics through `llvm.memcpy`.
+"""
+function split_copies!(mod::LLVM.Module)
     memcpy = LLVM.Intrinsic("llvm.memcpy")
     copies = LLVM.CallInst[inst for f in mod.functions for bb in f.blocks
                            for inst in bb.instructions
@@ -182,22 +186,20 @@ function expand_copies!(mod::LLVM.Module)
             len isa ConstantInt && volatile == ConstantInt(LLVM.Int1Type(), 0) || continue
             LLVM.width(LLVM.value_type(len)) <= 64 || continue
             unsigned_bytes = convert(UInt64, len)
-            0 < unsigned_bytes <= MAX_EXPANDED_COPY || continue
+            MIN_SPLIT_COPY_BYTES <= unsigned_bytes <= MAX_EXPANDED_COPY || continue
             bytes = Int(unsigned_bytes)
-            align = min(argument_alignment(copy, 1), argument_alignment(copy, 2), 8)
-            # bytes are what the back-end copies by itself
-            align > 1 || continue
+            dst_align = argument_alignment(copy, 1)
+            src_align = argument_alignment(copy, 2)
+            min(dst_align, src_align) > 1 || continue
             position!(builder, LLVM.before(copy))
-            offset = 0
-            while offset < bytes
-                width = min(align, prevpow(2, bytes - offset))
-                typ = LLVM.IntType(8 * width)
-                index = ConstantInt(Int64(offset))
+            len_type = LLVM.value_type(len)
+            for offset in 0:INLINE_COPY_BYTES:bytes-1
+                chunk = min(INLINE_COPY_BYTES, bytes - offset)
+                index = ConstantInt(offset)
                 from = inbounds_gep!(builder, LLVM.Int8Type(), src, [index])
                 to = inbounds_gep!(builder, LLVM.Int8Type(), dst, [index])
-                word = load!(builder, typ, from; align=width)
-                store!(builder, word, to; align=width)
-                offset += width
+                LLVM.memcpy!(builder, to, gcd(dst_align, offset),
+                             from, gcd(src_align, offset), ConstantInt(len_type, chunk))
             end
             erase!(copy)
             changed = true
@@ -207,7 +209,7 @@ function expand_copies!(mod::LLVM.Module)
 end
 
 function GPUCompiler.mcgen(@nospecialize(job::AnyCUDAJob), mod::LLVM.Module, format)
-    expand_copies!(mod)
+    split_copies!(mod)
     asm = invoke(GPUCompiler.mcgen,
                  Tuple{CompilerJob{PTXCompilerTarget}, LLVM.Module, typeof(format)},
                  job, mod, format)

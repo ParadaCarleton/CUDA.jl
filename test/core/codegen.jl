@@ -236,30 +236,40 @@ end
             ret void
         }
         declare void @llvm.memcpy.p0.p0.i$length_width(ptr, ptr, i$length_width, i1)"""
-    stores(ir) = [parse(Int, m[1]) for m in eachmatch(r"store i(\d+) ", ir)]
+    chunks(ir) = [parse(Int, m[1]) for m in
+                  eachmatch(r"call void @llvm\.memcpy\.[^\(]+\([^,]+, [^,]+, i\d+ (\d+), i1 false\)", ir)]
     expanded(ir) = LLVM.Context() do _
         mod = parse(LLVM.Module, ir)
-        changed = CUDACore.expand_copies!(mod)
+        changed = CUDACore.split_copies!(mod)
         LLVM.verify(mod)
         (; changed, ir=string(mod))
     end
-    for (bytes, align, widths) in [
-            (256, 8, fill(64, 32)), (256, 16, fill(64, 32)), (252, 8, [fill(64, 31); 32]),
-            (252, 4, fill(32, 63)), (7, 8, [32, 16, 8]), (1, 8, [8])]
+    for (bytes, align, expected) in [
+            (256, 8, fill(32, 8)), (256, 16, fill(32, 8)),
+            (252, 8, [fill(32, 7); 28]), (252, 4, [fill(32, 7); 28])]
         (; changed, ir) = expanded(copied(bytes, align))
         @test changed
-        @test !occursin("call void @llvm.memcpy", ir)
-        @test stores(ir) == widths
+        @test chunks(ir) == expected
     end
-    # the back-end's loop serves unaligned copies, and ones too long to write out
-    for (bytes, align) in [(256, 1), (CUDACore.MAX_EXPANDED_COPY + 8, 8)]
+    # Preserve short copies, unaligned copies, and copies above the expansion limit.
+    for (bytes, align) in [(7, 8), (256, 1), (CUDACore.MAX_EXPANDED_COPY + 8, 8)]
         (; changed, ir) = expanded(copied(bytes, align))
         @test !changed
-        @test occursin("call void @llvm.memcpy", ir)
+        @test chunks(ir) == [bytes]
     end
     @test expanded(copied(252, 8; length_width=8)).changed
     @test !expanded(copied(big(1) << 64, 8; length_width=128)).changed
     @test !expanded("define void @nothing_to_do() { ret void }").changed
+
+    padded = replace(copied(256, 8), "    call void" => """
+        store i8 42, ptr %src
+        %padding = getelementptr i8, ptr %src, i64 1
+        store i8 poison, ptr %padding
+        call void""")
+    (; changed, ir) = expanded(padded)
+    @test changed
+    @test chunks(ir) == fill(32, 8)
+    @test !occursin(r"\bload i\d+", ir)
 
     # every byte arrives in place, in structs of odd sizes too
     @noinline function pick(table::Ref{NTuple{N,T}}, i) where {N,T}
