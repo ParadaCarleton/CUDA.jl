@@ -71,8 +71,12 @@ end
     @test text(ptx; ignores_lines=true) == ".version 8.0\n.visible .entry k()\n{\n    ret;\n}\n"
     # a change to an instruction is still a new key
     @test text(replace(ptx, "ret;" => "exit;"); ignores_lines=true) != text(ptx; ignores_lines=true)
-    # full device debug info keeps the lines
-    @test text(ptx, ["--device-debug"]; ignores_lines=true) == ptx
+    # Full device debug info keeps the lines, including flags from an options file.
+    for opts in (["--device-debug"], ["-g"], ["--options-file", "debug.flags"],
+                 ["-optf=debug.flags"])
+        @test text(ptx, opts; ignores_lines=true) == ptx
+        @test text(ptx, opts; ignores_lines=true) != text(shifted, opts; ignores_lines=true)
+    end
     # the preference is off by default
     @test CUDACore.ptxas_cache_ignores_lines === false
 end

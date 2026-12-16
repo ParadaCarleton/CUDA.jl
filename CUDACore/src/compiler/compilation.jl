@@ -33,11 +33,14 @@ end
     ptxas_cache_text(asm, ptxas_opts; ignores_lines=ptxas_cache_ignores_lines)
 
 Return the PTX text that stands for `asm` in the ptxas cache key.
-Drop the `.file` and `.loc` lines when `ignores_lines` holds and `ptxas_opts` does not ask for `--device-debug`.
+Drop the `.file` and `.loc` lines when `ignores_lines` holds.
+Keep the full text for device debugging or an options file that can enable it.
 """
 function ptxas_cache_text(asm::AbstractString, ptxas_opts::AbstractVector{<:AbstractString};
                           ignores_lines::Bool=ptxas_cache_ignores_lines)::String
-    (ignores_lines && "--device-debug" ∉ ptxas_opts) || return String(asm)
+    ignores_lines || return String(asm)
+    any(option -> occursin(r"^(?:--device-debug|-g|--options-file|-optf)(?:=|$)", option),
+        ptxas_opts) && return String(asm)
     return replace(asm, r"^[ \t]*\.(?:file|loc)\b[^\n]*\n"m => "")
 end
 
