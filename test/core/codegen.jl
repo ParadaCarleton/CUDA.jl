@@ -261,6 +261,11 @@ end
     @test !expanded(copied(big(1) << 64, 8; length_width=128)).changed
     @test !expanded("define void @nothing_to_do() { ret void }").changed
 
+    multiple = replace(copied(256, 8), "    ret void" => """
+        call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 128, i1 false)
+        ret void""")
+    @test chunks(expanded(multiple).ir) == fill(32, 12)
+
     padded = replace(copied(256, 8), "    call void" => """
         store i8 42, ptr %src
         %padding = getelementptr i8, ptr %src, i64 1

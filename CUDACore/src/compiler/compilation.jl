@@ -174,10 +174,10 @@ Preserve raw memory semantics through `llvm.memcpy`.
 """
 function split_copies!(mod::LLVM.Module)
     memcpy = LLVM.Intrinsic("llvm.memcpy")
-    copies = LLVM.CallInst[inst for f in mod.functions for bb in f.blocks
-                           for inst in bb.instructions
-                           if inst isa LLVM.CallInst &&
-                              LLVM.isintrinsic(inst.called_operand, memcpy)]
+    copies = LLVM.CallInst[call for intrinsic in mod.functions
+                           if LLVM.isintrinsic(intrinsic, memcpy)
+                           for call in LLVM.users(intrinsic)
+                           if call isa LLVM.CallInst && call.called_operand == intrinsic]
     isempty(copies) && return false
     changed = false
     @dispose builder=IRBuilder() begin
