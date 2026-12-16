@@ -154,7 +154,57 @@ function rewrite_ptx_header(asm, ptx::VersionNumber, sm::SMVersion)
         r"\.target sm_\d+\w*" => ".target $(cpu_name(sm))")
 end
 
+# the largest copy to expand, in bytes: a longer one is cheaper as the back-end's loop, which
+# takes no code per byte
+const MAX_EXPANDED_COPY = 4096
+
+# the bytes that a pointer argument of `call` is known to be aligned to
+function argument_alignment(call::LLVM.CallInst, i::Integer)
+    attr = get(call.argument_attributes[i], :align, nothing)
+    return attr === nothing ? 1 : Int(LLVM.value(attr))
+end
+
+# Copy structs a word at a time: replace every `memcpy` of a constant size by loads and stores
+# of the widest integers that its alignment allows, up to 8 bytes. NVPTX expands a `memcpy` of
+# more than 64 bytes to a loop over single bytes, whatever its alignment, and `ptxas` then
+# unrolls that loop: copying a 256-byte struct on the stack takes 512 memory instructions.
+function expand_copies!(mod::LLVM.Module)
+    memcpy = LLVM.Intrinsic("llvm.memcpy")
+    copies = LLVM.CallInst[inst for f in mod.functions for bb in f.blocks
+                           for inst in bb.instructions
+                           if inst isa LLVM.CallInst &&
+                              LLVM.isintrinsic(inst.called_operand, memcpy)]
+    isempty(copies) && return false
+    changed = false
+    @dispose builder=IRBuilder() begin
+        for copy in copies
+            dst, src, len, volatile = copy.arguments
+            len isa ConstantInt && volatile == ConstantInt(LLVM.Int1Type(), 0) || continue
+            bytes = convert(Int, len)
+            align = min(argument_alignment(copy, 1), argument_alignment(copy, 2), 8)
+            # bytes are what the back-end copies by itself
+            0 < bytes <= MAX_EXPANDED_COPY && align > 1 || continue
+            position!(builder, LLVM.before(copy))
+            offset = 0
+            while offset < bytes
+                width = min(align, prevpow(2, bytes - offset))
+                typ = LLVM.IntType(8 * width)
+                index = ConstantInt(Int64(offset))
+                from = inbounds_gep!(builder, LLVM.Int8Type(), src, [index])
+                to = inbounds_gep!(builder, LLVM.Int8Type(), dst, [index])
+                word = load!(builder, typ, from; align=width)
+                store!(builder, word, to; align=width)
+                offset += width
+            end
+            erase!(copy)
+            changed = true
+        end
+    end
+    return changed
+end
+
 function GPUCompiler.mcgen(@nospecialize(job::AnyCUDAJob), mod::LLVM.Module, format)
+    expand_copies!(mod)
     asm = invoke(GPUCompiler.mcgen,
                  Tuple{CompilerJob{PTXCompilerTarget}, LLVM.Module, typeof(format)},
                  job, mod, format)

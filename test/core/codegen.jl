@@ -228,6 +228,56 @@ end
     end
 end
 
+@testset "struct copies take whole words" begin
+    # a `memcpy` of more than 64 bytes became a loop over single bytes
+    copied(bytes, align) = """
+        define void @copied(ptr %dst, ptr %src) {
+            call void @llvm.memcpy.p0.p0.i64(ptr align $align %dst, ptr align $align %src, i64 $bytes, i1 false)
+            ret void
+        }
+        declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)"""
+    stores(ir) = [parse(Int, m[1]) for m in eachmatch(r"store i(\d+) ", ir)]
+    expanded(ir) = LLVM.Context() do _
+        mod = parse(LLVM.Module, ir)
+        changed = CUDACore.expand_copies!(mod)
+        LLVM.verify(mod)
+        (; changed, ir=string(mod))
+    end
+    for (bytes, align, widths) in [
+            (256, 8, fill(64, 32)), (256, 16, fill(64, 32)), (252, 8, [fill(64, 31); 32]),
+            (252, 4, fill(32, 63)), (7, 8, [32, 16, 8]), (1, 8, [8])]
+        (; changed, ir) = expanded(copied(bytes, align))
+        @test changed
+        @test !occursin("call void @llvm.memcpy", ir)
+        @test stores(ir) == widths
+    end
+    # the back-end's loop serves unaligned copies, and ones too long to write out
+    for (bytes, align) in [(256, 1), (CUDACore.MAX_EXPANDED_COPY + 8, 8)]
+        (; changed, ir) = expanded(copied(bytes, align))
+        @test !changed
+        @test occursin("call void @llvm.memcpy", ir)
+    end
+    @test !expanded("define void @nothing_to_do() { ret void }").changed
+
+    # every byte arrives in place, in structs of odd sizes too
+    @noinline function pick(table::Ref{NTuple{N,T}}, i) where {N,T}
+        return @inbounds getindex(table[], i)
+    end
+    function kernel(out, values, i)
+        table = Ref(values)
+        copy = Ref(table[])
+        for j in eachindex(out)
+            @inbounds out[j] = pick(copy, mod1(i + j, length(values)))
+        end
+        return
+    end
+    for values in (ntuple(Int64, 33), ntuple(Float32, 63), ntuple(UInt8, 101))
+        out = CuArray(zeros(eltype(values), length(values)))
+        @cuda kernel(out, values, 0)
+        @test Array(out) == [values[mod1(j, end)] for j in eachindex(values)]
+    end
+end
+
 @testset "header rewrite (.target/.version bump)" begin
     # When the LLVM back-end can't reach the device cap (e.g., a device newer
     # than what NVPTX_LLVM_Backend_jll supports), `_compiler_config` produces a
