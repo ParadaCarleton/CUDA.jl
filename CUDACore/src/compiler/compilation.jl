@@ -167,12 +167,13 @@ function argument_alignment(call::LLVM.CallInst, i::Integer)
 end
 
 """
-    split_copies!(mod)
+    split_copies!(mod, backend)
 
 Split aligned, constant-size copies into chunks below NVPTX's loop threshold.
 Preserve raw memory semantics through `llvm.memcpy`.
 """
-function split_copies!(mod::LLVM.Module)
+function split_copies!(mod::LLVM.Module, backend::Symbol)
+    backend === :nvptx || return false
     memcpy = LLVM.Intrinsic("llvm.memcpy")
     copies = LLVM.CallInst[call for intrinsic in mod.functions
                            if LLVM.isintrinsic(intrinsic, memcpy)
@@ -209,7 +210,9 @@ function split_copies!(mod::LLVM.Module)
 end
 
 function GPUCompiler.mcgen(@nospecialize(job::AnyCUDAJob), mod::LLVM.Module, format)
-    split_copies!(mod)
+    if format == LLVM.CodeGenFileType.Assembly
+        split_copies!(mod, job.config.target.backend)
+    end
     asm = invoke(GPUCompiler.mcgen,
                  Tuple{CompilerJob{PTXCompilerTarget}, LLVM.Module, typeof(format)},
                  job, mod, format)

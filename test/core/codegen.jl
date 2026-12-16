@@ -238,9 +238,9 @@ end
         declare void @llvm.memcpy.p0.p0.i$length_width(ptr, ptr, i$length_width, i1)"""
     chunks(ir) = [parse(Int, m[1]) for m in
                   eachmatch(r"call void @llvm\.memcpy\.[^\(]+\([^,]+, [^,]+, i\d+ (\d+), i1 false\)", ir)]
-    expanded(ir) = LLVM.Context() do _
+    expanded(ir; backend=:nvptx) = LLVM.Context() do _
         mod = parse(LLVM.Module, ir)
-        changed = CUDACore.split_copies!(mod)
+        changed = CUDACore.split_copies!(mod, backend)
         LLVM.verify(mod)
         (; changed, ir=string(mod))
     end
@@ -260,6 +260,10 @@ end
     @test expanded(copied(252, 8; length_width=8)).changed
     @test !expanded(copied(big(1) << 64, 8; length_width=128)).changed
     @test !expanded("define void @nothing_to_do() { ret void }").changed
+
+    nvvm_copy = expanded(copied(256, 8); backend=:nvvm)
+    @test !nvvm_copy.changed
+    @test chunks(nvvm_copy.ir) == [256]
 
     multiple = replace(copied(256, 8), "    ret void" => """
         call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 128, i1 false)
