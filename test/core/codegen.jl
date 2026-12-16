@@ -229,6 +229,7 @@ end
 end
 
 @testset "struct copies take whole words" begin
+    (; LLVM) = CUDACore
     # a `memcpy` of more than 64 bytes became a loop over single bytes
     copied(bytes, align; length_width=64) = """
         define void @copied(ptr %dst, ptr %src) {
