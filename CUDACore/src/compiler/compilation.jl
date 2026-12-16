@@ -41,7 +41,19 @@ function ptxas_cache_text(asm::AbstractString, ptxas_opts::AbstractVector{<:Abst
     ignores_lines || return String(asm)
     any(option -> occursin(r"^(?:--device-debug|-g|--options-file|-optf)(?:=|$)", option),
         ptxas_opts) && return String(asm)
-    return replace(asm, r"^[ \t]*\.(?:file|loc)\b[^\n]*\n"m => "")
+    # Inline PTX can close a block comment and start an instruction on the same line.
+    occursin("/*", asm) && return String(asm)
+    directives = r"""
+        ^[ \t]*(?:
+            \.file[ \t]+[0-9]+[ \t]+"(?:[^"\\\r\n]|\\[^\r\n])*"
+                (?:[ \t]*,[ \t]*[0-9]+[ \t]*,[ \t]*[0-9]+)?
+          | \.loc[ \t]+[0-9]+[ \t]+[0-9]+[ \t]+[0-9]+
+                (?:[ \t]*,[ \t]*function_name[ \t]+[a-zA-Z0-9_$.]+
+                    (?:[ \t]*\+[ \t]*[0-9]+)?
+                    [ \t]*,[ \t]*inlined_at[ \t]+[0-9]+[ \t]+[0-9]+[ \t]+[0-9]+)?
+        )[ \t]*(?://[^\r\n]*)?\r?(?:\n|\z)
+        """mx
+    return replace(asm, directives => "")
 end
 
 Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams

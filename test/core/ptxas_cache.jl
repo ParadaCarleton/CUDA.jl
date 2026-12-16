@@ -71,6 +71,14 @@ end
     @test text(ptx; ignores_lines=true) == ".version 8.0\n.visible .entry k()\n{\n    ret;\n}\n"
     # a change to an instruction is still a new key
     @test text(replace(ptx, "ret;" => "exit;"); ignores_lines=true) != text(ptx; ignores_lines=true)
+    inline_ptx = replace(ptx, "    ret;" => "    /* Inline comment.\n    .loc 1 10 5 */ ret;")
+    @test text(inline_ptx; ignores_lines=true) !=
+          text(replace(inline_ptx, "ret;" => "exit;"); ignores_lines=true)
+    shared_line = replace(ptx, ".loc 1 10 5\n    ret;" => ".loc 1 10 5 ret;")
+    @test text(shared_line; ignores_lines=true) !=
+          text(replace(shared_line, "ret;" => "exit;"); ignores_lines=true)
+    inlined = replace(ptx, ".loc 1 10 5" => ".loc 1 10 5, function_name .debug_str+16, inlined_at 1 20 9")
+    @test text(inlined; ignores_lines=true) == text(ptx; ignores_lines=true)
     # Full device debug info keeps the lines, including flags from an options file.
     for opts in (["--device-debug"], ["-g"], ["--options-file", "debug.flags"],
                  ["-optf=debug.flags"])
