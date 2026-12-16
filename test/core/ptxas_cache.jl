@@ -93,6 +93,7 @@ end
         \t}
         """
     @test text(ptx * section(2); ignores_lines=true) == text(ptx; ignores_lines=true)
+    @test text(ptx * section(2); ignores_lines=true) == text(shifted * section(42); ignores_lines=true)
     @test text(section(2) * ptx * section(2); ignores_lines=true) == text(ptx; ignores_lines=true)
     names = """
         .section .debug_str {

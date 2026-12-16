@@ -61,7 +61,7 @@ function ptxas_cache_text(asm::AbstractString, ptxas_opts::AbstractVector{<:Abst
             [ \t]*(?://[^\r\n]*)?\r?\n)*+
         [ \t]*\}[ \t]*\r?(?:\n|\z)
         """mx
-    return replace(replace(asm, directives => ""), sections => "")
+    return replace(asm, directives => "", sections => "")
 end
 
 """
