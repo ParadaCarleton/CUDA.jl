@@ -231,15 +231,15 @@ end
 @testset "struct copies take whole words" begin
     (; LLVM, GPUCompiler) = CUDACore
     # a `memcpy` of more than 64 bytes became a loop over single bytes
-    copied(bytes, align; length_width=64) = """
+    copied(bytes::Integer, align::Integer; length_width::Integer=64)::String = """
         define void @copied(ptr %dst, ptr %src) {
             call void @llvm.memcpy.p0.p0.i$length_width(ptr align $align %dst, ptr align $align %src, i$length_width $bytes, i1 false)
             ret void
         }
         declare void @llvm.memcpy.p0.p0.i$length_width(ptr, ptr, i$length_width, i1)"""
-    chunks(ir) = [parse(Int, m[1]) for m in
-                  eachmatch(r"call void @llvm\.memcpy\.[^\(]+\([^,]+, [^,]+, i\d+ (\d+), i1 false\)", ir)]
-    expanded(ir; backend=:nvptx) = LLVM.Context() do _
+    chunks(ir::AbstractString)::Vector{Int} = [parse(Int, m[1]) for m in
+        eachmatch(r"call void @llvm\.memcpy\.[^\(]+\([^,]+, [^,]+, i\d+ (\d+), i1 false\)", ir)]
+    expanded(ir::AbstractString; backend::Symbol=:nvptx) = LLVM.Context(; opaque_pointers=true) do _
         mod = parse(LLVM.Module, ir)
         changed = CUDACore.split_copies!(mod, backend)
         LLVM.verify(mod)
@@ -298,10 +298,10 @@ end
     @test occursin(r"\bst(?:\.\w+)*(?:\.[bus]64|\.v[24]\.[bus]32)\s", ptx)
 
     # every byte arrives in place, in structs of odd sizes too
-    @noinline function pick(table::Ref{NTuple{N,T}}, i) where {N,T}
+    @noinline function pick(table::Ref{NTuple{N,T}}, i::Integer) where {N,T}
         return @inbounds getindex(table[], i)
     end
-    function kernel(out, values, i)
+    function kernel(out::AbstractVector{T}, values::NTuple{N,T}, i::Integer) where {N,T}
         table = Ref(values)
         copy = Ref(table[])
         for j in eachindex(out)

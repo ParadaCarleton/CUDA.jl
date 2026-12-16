@@ -161,8 +161,8 @@ const INLINE_COPY_BYTES = 32
 const MIN_SPLIT_COPY_BYTES = 64
 
 # the bytes that a pointer argument of `call` is known to be aligned to
-function argument_alignment(call::LLVM.CallInst, i::Integer)
-    attr = get(call.argument_attributes[i], :align, nothing)
+function argument_alignment(call::LLVM.CallBase, index::Integer)::Int
+    attr = get(call.argument_attributes[index], :align, nothing)
     return attr === nothing ? 1 : Int(LLVM.value(attr))
 end
 
