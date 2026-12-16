@@ -98,6 +98,7 @@ end
         @test approx_key != exact_key
         @test approx_key == CUDACore.ptxas_cache_key(ptxas, opts, shifted; ignores_lines=true)
     end
-    # the preference is off by default
-    @test CUDACore.ptxas_cache_ignores_lines === false
+    preference = CUDACore.Preferences.load_preference(CUDACore, "ptxas_cache_ignores_lines", false)
+    @test CUDACore.ptxas_cache_ignores_lines === preference
+    @test CUDACore.ptxas_cache_text(ptx, String[]) == text(ptx; ignores_lines=preference)
 end
