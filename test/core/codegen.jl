@@ -245,18 +245,21 @@ end
         LLVM.verify(mod)
         (; changed, ir=string(mod))
     end
-    for (bytes, align, expected) in [
-            (256, 8, fill(32, 8)), (256, 16, fill(32, 8)),
-            (252, 8, [fill(32, 7); 28]), (252, 4, [fill(32, 7); 28])]
-        (; changed, ir) = expanded(copied(bytes, align))
+    for case in ((; bytes=256, alignment=8, expected=fill(32, 8)),
+                 (; bytes=256, alignment=16, expected=fill(32, 8)),
+                 (; bytes=252, alignment=8, expected=[fill(32, 7); 28]),
+                 (; bytes=252, alignment=4, expected=[fill(32, 7); 28]))
+        (; changed, ir) = expanded(copied(case.bytes, case.alignment))
         @test changed
-        @test chunks(ir) == expected
+        @test chunks(ir) == case.expected
     end
     # Preserve short copies, unaligned copies, and copies above the expansion limit.
-    for (bytes, align) in [(7, 8), (256, 1), (CUDACore.MAX_EXPANDED_COPY + 8, 8)]
-        (; changed, ir) = expanded(copied(bytes, align))
+    for case in ((; bytes=7, alignment=8),
+                 (; bytes=256, alignment=1),
+                 (; bytes=CUDACore.MAX_EXPANDED_COPY + 8, alignment=8))
+        (; changed, ir) = expanded(copied(case.bytes, case.alignment))
         @test !changed
-        @test chunks(ir) == [bytes]
+        @test chunks(ir) == [case.bytes]
     end
     @test expanded(copied(252, 8; length_width=8)).changed
     @test !expanded(copied(big(1) << 64, 8; length_width=128)).changed
