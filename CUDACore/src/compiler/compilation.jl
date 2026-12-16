@@ -169,12 +169,20 @@ function argument_alignment(call::LLVM.CallBase, index::Integer)::Int
 end
 
 """
+    raw_byte()
+
+Return the type of one byte of unknown contents.
+LLVM 23's byte type keeps a pointer usable after a copy. An integer keeps only its address, and older versions have no better type.
+"""
+raw_byte()::LLVM.LLVMType = LLVM.version() >= v"23" ? LLVM.ByteType(8) : LLVM.Int8Type()
+
+"""
     expand_copies!(mod, backend)
 
 Write aligned, nonvolatile NVPTX copies of at most 4096 bytes out as loads and stores of up to 8 bytes.
 NVPTX then sees through a chain of struct copies and removes it.
 It keeps a `memcpy` on the stack, and copies one of more than 64 bytes by single bytes.
-Each word is a vector of bytes: an integer load would spread a poison byte to the whole word.
+Each word is a vector of bytes: one wide load would spread a poison byte to the whole word.
 Return whether `mod` changed.
 """
 function expand_copies!(mod::LLVM.Module, backend::Symbol)
@@ -200,7 +208,7 @@ function expand_copies!(mod::LLVM.Module, backend::Symbol)
             offset = 0
             while offset < bytes
                 width = min(align, prevpow(2, bytes - offset))
-                typ = LLVM.VectorType(LLVM.Int8Type(), width)
+                typ = LLVM.VectorType(raw_byte(), width)
                 index = ConstantInt(offset)
                 from = inbounds_gep!(builder, LLVM.Int8Type(), src, [index])
                 to = inbounds_gep!(builder, LLVM.Int8Type(), dst, [index])

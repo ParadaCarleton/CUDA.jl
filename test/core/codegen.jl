@@ -236,9 +236,10 @@ end
             ret void
         }
         declare void @llvm.memcpy.p0.p0.i$length_width(ptr, ptr, i$length_width, i1)"""
+    raw_word = LLVM.version() >= v"23" ? r"store <(\d+) x b8>" : r"store <(\d+) x i8>"
     copies(ir::AbstractString)::Int = count("call void @llvm.memcpy", ir)
     words(ir::AbstractString)::Vector{Int} =
-        [parse(Int, m[1]) for m in eachmatch(r"store <(\d+) x i8>", ir)]
+        [parse(Int, m[1]) for m in eachmatch(raw_word, ir)]
     expanded(ir::AbstractString; backend::Symbol=:nvptx, passes::AbstractString="") =
         LLVM.Context(; opaque_pointers=true) do _
             mod = parse(LLVM.Module, ir)
@@ -300,14 +301,27 @@ end
         declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)"""
     @test occursin("ret i8 42", expanded(padded; passes="default<O2>").ir)
 
+    # a pointer in a struct still names its array
+    carried = """
+        define ptr @carried(ptr %array) {
+            %src = alloca [256 x i8], align 8
+            %dst = alloca [256 x i8], align 8
+            %stored = getelementptr i8, ptr %src, i64 16
+            store ptr %array, ptr %stored, align 8
+            call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 256, i1 false)
+            %copied = getelementptr i8, ptr %dst, i64 16
+            %pointer = load ptr, ptr %copied, align 8
+            ret ptr %pointer
+        }
+        declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)"""
+    @test occursin("ret ptr %array", expanded(carried; passes="default<O2>").ir)
+
     config = CUDACore.compiler_config(device(); codegen=:nvptx)
     source = GPUCompiler.methodinstance(typeof(identity), Tuple{Nothing})
     job = GPUCompiler.CompilerJob(source, config)
     function ptx(ir::AbstractString)::String
         return LLVM.Context(; opaque_pointers=true) do _
-            LLVM.@dispose mod=parse(LLVM.Module, ir) begin
-                first(GPUCompiler.emit_asm(job, mod, LLVM.CodeGenFileType.Assembly))
-            end
+            first(GPUCompiler.emit_asm(job, parse(LLVM.Module, ir), LLVM.CodeGenFileType.Assembly))
         end
     end
     narrow_store = r"\bst(?:\.\w+)*\.[bus](?:8|16)\s"
@@ -349,6 +363,20 @@ end
         @cuda kernel(out, values, 0)
         @test Array(out) == [values[mod1(j, end)] for j in eachindex(values)]
     end
+
+    # arrays in a copied struct can still be read
+    function read_through(out::AbstractVector{T}, arrays::NTuple{N,<:AbstractVector{T}}, i::Integer) where {N,T}
+        table = Ref(arrays)
+        copy = Ref(table[])
+        for j in eachindex(out)
+            @inbounds out[j] = pick(copy, mod1(i + j, length(arrays)))[j]
+        end
+        return
+    end
+    columns = [Float32.(10k .+ (1:9)) for k in 1:9]
+    out = CUDA.zeros(Float32, 9)
+    @cuda read_through(out, Tuple(CuArray.(columns)), 0)
+    @test Array(out) == [columns[j][j] for j in 1:9]
 end
 
 @testset "header rewrite (.target/.version bump)" begin
