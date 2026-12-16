@@ -56,9 +56,8 @@ function ptxas_cache_text(asm::AbstractString, ptxas_opts::AbstractVector{<:Abst
         """mx
     # A section body holds data directives and labels. Any other line keeps the section in the key.
     sections = r"""
-        ^[ \t]*\.section[ \t]+\.debug_\w+[ \t]*\r?\n
-        [ \t]*\{[ \t]*\r?\n
-        (?:[ \t]*(?:\.b(?:8|16|32|64)[ \t]+[^{};/\r\n]+|[.$][a-zA-Z0-9_$.]+:)
+        ^[ \t]*\.section[ \t]+\.debug_\w+[ \t]*(?:\r?\n[ \t]*)?\{[ \t]*\r?\n
+        (?:[ \t]*(?:\.b(?:8|16|32|64)[ \t]+[^{};/\r\n]+|[a-zA-Z_$.][a-zA-Z0-9_$.]*:)?
             [ \t]*(?://[^\r\n]*)?\r?\n)*+
         [ \t]*\}[ \t]*\r?(?:\n|\z)
         """mx

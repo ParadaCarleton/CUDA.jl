@@ -94,6 +94,17 @@ end
         """
     @test text(ptx * section(2); ignores_lines=true) == text(ptx; ignores_lines=true)
     @test text(section(2) * ptx * section(2); ignores_lines=true) == text(ptx; ignores_lines=true)
+    names = """
+        .section .debug_str {
+        info_string0:
+            .b8 102 // f
+
+            .b8 111, 111, 0
+        }
+        """
+    @test text(ptx * names; ignores_lines=true) == text(ptx; ignores_lines=true)
+    @test text(ptx * names; ignores_lines=true) ==
+          text(ptx * replace(names, "102 // f" => "103 // g"); ignores_lines=true)
     @test text(ptx * section(2); ignores_lines=false) != text(ptx * section(42); ignores_lines=false)
     @test text(ptx * section(2), ["-g"]; ignores_lines=true) != text(ptx * section(42), ["-g"]; ignores_lines=true)
     # a section with any other line stays in the key
