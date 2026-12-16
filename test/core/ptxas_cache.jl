@@ -85,6 +85,16 @@ end
         @test text(ptx, opts; ignores_lines=true) == ptx
         @test text(ptx, opts; ignores_lines=true) != text(shifted, opts; ignores_lines=true)
     end
+    mktemp() do executable, _
+        ptxas = Cmd([executable])
+        opts = ["--generate-line-info"]
+        without_lines = text(ptx; ignores_lines=true)
+        exact_key = CUDACore.ptxas_cache_key(ptxas, opts, without_lines; ignores_lines=false)
+        approx_key = CUDACore.ptxas_cache_key(ptxas, opts, ptx; ignores_lines=true)
+        @test exact_key == [executable, string(mtime(executable)), only(opts), without_lines]
+        @test approx_key != exact_key
+        @test approx_key == CUDACore.ptxas_cache_key(ptxas, opts, shifted; ignores_lines=true)
+    end
     # the preference is off by default
     @test CUDACore.ptxas_cache_ignores_lines === false
 end

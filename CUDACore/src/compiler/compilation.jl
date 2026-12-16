@@ -56,6 +56,20 @@ function ptxas_cache_text(asm::AbstractString, ptxas_opts::AbstractVector{<:Abst
     return replace(asm, directives => "")
 end
 
+"""
+    ptxas_cache_key(ptxas, ptxas_opts, asm; ignores_lines=ptxas_cache_ignores_lines)
+
+Return the key for this assembler invocation. Reserve an empty executable field for normalized PTX.
+"""
+function ptxas_cache_key(ptxas::Cmd, ptxas_opts::AbstractVector{<:AbstractString},
+                         asm::AbstractString; ignores_lines::Bool=ptxas_cache_ignores_lines)::Vector{String}
+    cache_text = ptxas_cache_text(asm, ptxas_opts; ignores_lines)
+    # Include the executable's modification time to detect toolkit updates at the same path.
+    key = [ptxas.exec; string(mtime(first(ptxas.exec))); ptxas_opts; cache_text]
+    cache_text == asm || pushfirst!(key, "")
+    return key
+end
+
 Base.@kwdef struct CUDACompilerParams <: AbstractCUDACompilerParams
     sm::SMVersion
     ptx::VersionNumber
@@ -695,8 +709,7 @@ function assemble(@nospecialize(job::CompilerJob), asm::String, needs_cudadevrt:
     append!(ptxas_opts, ["--verbose", "--gpu-name", arch])
     append!(ptxas_opts, job.config.params.ptxas_flags)
     ptxas = CUDA_Compiler.ptxas()::Cmd
-    # a toolkit upgraded in place keeps its path, so the key also holds the file time
-    key = [ptxas.exec; string(mtime(first(ptxas.exec))); ptxas_opts; ptxas_cache_text(asm, ptxas_opts)]
+    key = ptxas_cache_key(ptxas, ptxas_opts, asm)
     cache = Base.@lock ptxas_cache_lock @get_scratch!("ptxas")
     cached_ptxas(cache, key, ptxas_output) do
         local proc, log, reason, msg  # the linker step below has its own
