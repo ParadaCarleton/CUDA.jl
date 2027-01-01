@@ -44,19 +44,19 @@ end
     kernels = GPUCompiler.with_compile_hook(hook) do
         tasks = [Threads.@spawn(@cuda launch=false slow_kernel(x)) for _ in 1:4]
 
-        # ptxas runs without holding the lock, so we can take it while the slow kernel is
-        # being assembled. holding on to it keeps that kernel from completing.
+        # a kernel compiles without the lock, so we can take it meanwhile. holding on to it
+        # keeps that kernel from completing.
         lock(CUDACore.cufunction_lock)
         deadline = time() + 60
-        while isempty(CUDACore.assembling_jobs) && time() < deadline
+        while isempty(CUDACore.compiling_jobs) && time() < deadline
             unlock(CUDACore.cufunction_lock)
             sleep(0.01)
             lock(CUDACore.cufunction_lock)
         end
         try
-            @test !isempty(CUDACore.assembling_jobs)
+            @test !isempty(CUDACore.compiling_jobs)
 
-            # other kernels can still be compiled, assembling them under the lock
+            # other kernels can still be compiled, under the lock
             @cuda launch=false other_kernel(x)
             @test !any(istaskdone, tasks)
         finally
@@ -81,6 +81,30 @@ end
         end
     end
     @test all(err -> occursin("Failed to compile PTX", sprint(showerror, err)), fetch.(tasks))
+end
+
+# the generators of two kernels wait for each other, which takes two code generations at once
+const generators_running = Threads.Atomic{Int}(0)
+const generators_met = Threads.Atomic{Int}(0)
+@generated function wait_for_other_generator(::Val{N}) where {N}
+    Threads.atomic_add!(generators_running, 1)
+    deadline = time() + 30
+    while generators_running[] < 2 && time() < deadline
+        GC.safepoint()
+    end
+    generators_running[] == 2 && Threads.atomic_add!(generators_met, 1)
+    return :(N)
+end
+if VERSION >= v"1.12" && Threads.nthreads() > 1
+    @testset "concurrent code generation" begin
+        meeting_kernel(x, n) = (x[1] = wait_for_other_generator(n); return)
+        x = CuArray{Int}(undef, 2)
+        @sync for n in 1:2
+            Threads.@spawn @cuda meeting_kernel(view(x, n:n), Val(n))
+        end
+        @test generators_met[] == 2
+        @test Array(x) == [1, 2]
+    end
 end
 
 @testset "threaded arrays" begin
