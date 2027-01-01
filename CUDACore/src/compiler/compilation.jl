@@ -838,10 +838,11 @@ end
 # compiled yet. Every lookup is reported to the `@device_code_*` hook, so reflection
 # observes cached kernels without recompiling them.
 #
-# Must be called with `cufunction_lock` held. Code generation happens under that lock, but
-# it is released while `ptxas` and `nvlink` run, so that other tasks can generate or look
-# up other kernels in the meantime. Concurrent requests for a job that is being assembled
-# wait for that result instead of compiling the job again.
+# Must be called with `cufunction_lock` held. The lock guards the tables of results, and is
+# released while the job compiles, so that other tasks can compile or look up other kernels
+# in the meantime. Before Julia 1.12, code generation holds it too: GPUCompiler then has
+# process-wide state. Concurrent requests for a job that is being compiled wait for that
+# result instead of compiling the job again.
 #
 # Specialize on the target/parameter types so callers can avoid boxing CompilerJob.
 # Keep the body out of callers that specialize per kernel.
@@ -852,33 +853,23 @@ end
         if res !== nothing && res.image !== nothing
             return res
         end
-        assembled = get(assembling_jobs, job, nothing)
-        assembled === nothing && return compile_and_store(job)
+        compiled = get(compiling_jobs, job, nothing)
+        compiled === nothing && return compile_and_store(job)
         # the other task may fail, in which case we compile the job ourselves
-        Base.wait(assembled)
+        Base.wait(compiled)
     end
 end
 
 # kept separate so that the cache-hit path above stays cheap
 @noinline function compile_and_store(job::CompilerJob)::CUDACompilerResults
-    t0 = time_ns()
-    ptx = emit_ptx(job)
-    compile_time = time_ns() - t0
-    assembled = Threads.Condition(cufunction_lock)
-    assembling_jobs[job] = assembled
+    compiled = Threads.Condition(cufunction_lock)
+    compiling_jobs[job] = compiled
     try
-        # when the lock is held reentrantly, this keeps it held and assembles under it
-        unlock(cufunction_lock)
-        t0 = time_ns()
-        image = try
+        ptx, emit_time = compile_step(() -> emit_ptx(job), VERSION >= v"1.12")
+        image, assemble_time = compile_step(true) do
             assemble(job, ptx.asm, ptx.needs_cudadevrt)
-        finally
-            # (not counting the wait for the lock)
-            compile_time += time_ns() - t0
-            # an interrupt here would leave us without the lock, unable to wake waiters
-            Base.disable_sigint(() -> lock(cufunction_lock))
         end
-        record_compilation!(compile_time / 1e9)
+        record_compilation!(emit_time + assemble_time)
 
         # GPUCompiler selects persistent or session-local storage from the relocation
         # strategy and the Julia runtime's relocation support.
@@ -889,13 +880,27 @@ end
         res.image = image
         return res
     finally
-        delete!(assembling_jobs, job)
-        notify(assembled)
+        delete!(compiling_jobs, job)
+        notify(compiled)
     end
 end
 
-# jobs whose PTX code is being assembled, see `compile_or_lookup`
-const assembling_jobs = Dict{CompilerJob,Threads.Condition}()
+# Call `f`, without `cufunction_lock` if `release`. Return its result and its time in seconds,
+# which leaves out the wait for the lock. A lock held reentrantly stays held.
+function compile_step(f, release::Bool)
+    release && unlock(cufunction_lock)
+    start = time_ns()
+    try
+        result = f()
+        return result, (time_ns() - start) / 1e9
+    finally
+        # an interrupt here would leave us without the lock, unable to wake waiters
+        release && Base.disable_sigint(() -> lock(cufunction_lock))
+    end
+end
+
+# jobs that a task is compiling, see `compile_or_lookup`
+const compiling_jobs = Dict{CompilerJob,Threads.Condition}()
 
 
 ## compilation statistics, reported by `CUDA.@timed` and `CUDA.@time`
